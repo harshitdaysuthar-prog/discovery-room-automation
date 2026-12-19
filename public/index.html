@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Discovery Room</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:20px;background:#080d19;color:#eee;font-family:Arial}
+main{max-width:800px;margin:auto}
+h1{color:#d5b77c}
+.panel{background:#111b2d;padding:20px;border:1px solid #34415a;border-radius:12px;margin-top:20px}
+label{display:block;color:#d5b77c;margin:16px 0 8px}
+input,select,textarea{width:100%;padding:13px;background:#080f1d;color:white;border:1px solid #43516b;border-radius:7px;font-size:16px}
+textarea{min-height:100px}
+button{width:100%;padding:15px;margin-top:20px;background:#c9a96e;border:0;border-radius:7px;font-weight:bold;font-size:16px}
+#output{white-space:pre-wrap;line-height:1.7;margin-top:20px}
+</style>
+</head>
+<body>
+<main>
+<h1>THE DISCOVERY ROOM</h1>
+<p>Khoj Ke Paar | AI Documentary Studio</p>
+<div class="panel">
+<h2>15-Minute Documentary Generator</h2>
+<label>Documentary Topic</label>
+<input id="topic" placeholder="Enter your video topic">
+<label>Language</label>
+<select id="language">
+<option>Hindi</option><option>Hinglish</option><option>English</option>
+</select>
+<label>Documentary Category</label>
+<select id="category">
+<option>Historical Investigation</option>
+<option>Science and Space</option>
+<option>Mystery and Unsolved Cases</option>
+<option>Geography and Civilizations</option>
+</select>
+<label>Special Instructions</label>
+<textarea id="extra" placeholder="Optional instructions"></textarea>
+<button id="btn" onclick="generate()">GENERATE DOCUMENTARY</button>
+<p id="status"></p>
+<div id="output"></div>
+</div>
+</main>
+<script>
+async function generate(){
+const topic=document.getElementById("topic").value.trim();
+if(!topic){alert("Enter a topic");return}
+const language=document.getElementById("language").value;
+const category=document.getElementById("category").value;
+const extra=document.getElementById("extra").value;
+const btn=document.getElementById("btn");
+const status=document.getElementById("status");
+const output=document.getElementById("output");
+btn.disabled=true;
+status.textContent="Creating your documentary...";
+output.textContent="";
+const prompt=`You are the senior documentary writer for THE DISCOVERY ROOM: KHOJ KE PAAR.
+
+TOPIC: ${topic}
+LANGUAGE: ${language}
+CATEGORY: ${category}
+DURATION: 15 MINUTES
+SPECIAL INSTRUCTIONS: ${extra}
+
+Create a complete, detailed, professional 15-minute YouTube documentary script.
+
+LENGTH: Target approximately 1800-2200 spoken words. Never replace a full script with a summary or short conclusion.
+
+STRUCTURE:
+1. Powerful 30-second opening hook.
+2. Channel introduction.
+3. Historical/scientific background.
+4. Detailed chronological story.
+5. Evidence and investigation.
+6. Competing theories, clearly distinguished from established facts.
+7. Analysis and unanswered questions.
+8. Powerful conclusion and natural channel outro.
+
+QUALITY RULES:
+- Natural, fluent and grammatically correct Hindi narration.
+- Cinematic but believable storytelling.
+- Strong curiosity and retention throughout.
+- Detailed explanations, not repetitive filler.
+- Include scene directions, archival visual suggestions, maps and graphics.
+- Never invent dates, events, quotations, documents or sources.
+- Never claim to have consulted a source unless you can identify it.
+- Clearly distinguish established facts, disputed claims and speculation.
+- If a fact is uncertain, write [VERIFY] and explain what needs checking.
+- Give specific book titles, authors, archival collections or credible source names wherever known.
+- Do not fabricate citations or pretend that research has been completed.
+- End with a source list and separate fact-check notes.
+
+Write the entire script, not an outline. If output limits prevent completion, stop at a natural section and clearly state which section remains.`;
+try{
+const r=await fetch("/api/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({messages:[{role:"user",content:prompt}]})});
+const data=await r.json();
+if(!r.ok)throw new Error(data.error||"Generation failed");
+output.textContent=data.choices?.[0]?.message?.content||"No response received";
+status.textContent="Generation completed.";
+}catch(e){status.textContent="Error: "+e.message}
+finally{btn.disabled=false}
+}
+</script>
+</body>
+</html>
+
