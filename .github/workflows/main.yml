@@ -37,7 +37,6 @@ jobs:
           import os
           import time
           import wave
-          import struct
           import re
           import requests
           from google import genai
@@ -111,8 +110,7 @@ jobs:
               http_options=types.HttpOptions(api_version="v1beta")
           )
 
-          # Keep first test short to verify API and audio output.
-          # Full-script narration will be added after this test succeeds.
+          # First integration test: first 2500 characters
           text_to_speak = script[:2500]
 
           contents = [
@@ -164,16 +162,23 @@ jobs:
           if not audio_data:
               raise RuntimeError("No audio received from Gemini TTS")
 
-          # Convert raw PCM audio to WAV when needed
-          if mime_type.startswith("audio/L"):
-              match = re.search(r"audio/L(\d+)", mime_type)
+          # STEP 3: Convert PCM audio to WAV
+          if mime_type.lower().startswith("audio/l"):
+              match = re.search(
+                  r"audio/l(\d+)",
+                  mime_type,
+                  re.IGNORECASE
+              )
+
               bits = int(match.group(1)) if match else 16
 
               rate_match = re.search(r"rate=(\d+)", mime_type)
               rate = int(rate_match.group(1)) if rate_match else 24000
 
               if bits != 16:
-                  raise RuntimeError("Unexpected audio bit depth: " + str(bits))
+                  raise RuntimeError(
+                      "Unexpected audio bit depth: " + str(bits)
+                  )
 
               with wave.open("output/documentary-voice.wav", "wb") as wav:
                   wav.setnchannels(1)
@@ -181,13 +186,17 @@ jobs:
                   wav.setframerate(rate)
                   wav.writeframes(bytes(audio_data))
 
-          elif mime_type == "audio/wav":
+          elif mime_type.lower().startswith("audio/wav"):
               with open("output/documentary-voice.wav", "wb") as f:
                   f.write(audio_data)
+
           else:
-              raise RuntimeError("Unexpected audio format: " + mime_type)
+              raise RuntimeError(
+                  "Unexpected audio format: " + mime_type
+              )
 
           print("Hindi voice generated successfully!")
+          print("Audio format:", mime_type)
           PY
 
       - name: Upload Documentary Files
