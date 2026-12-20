@@ -26,105 +26,173 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests
+        run: pip install requests google-genai
 
-      - name: Generate Hindi Documentary
+      - name: Generate Script and Hindi Voice
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOPIC: ${{ inputs.topic }}
         run: |
           python - <<'PY'
           import os
+          import time
+          import wave
+          import struct
+          import re
           import requests
+          from google import genai
+          from google.genai import types
 
+          key = os.environ["GEMINI_API_KEY"]
           topic = os.environ["TOPIC"]
-          key = os.environ.get("GEMINI_API_KEY")
-
-          if not key:
-              raise ValueError("GEMINI_API_KEY secret is missing")
-
-          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
-
-          prompt = f"""
-          You are an expert Hindi documentary writer and researcher.
-
-          TOPIC: {topic}
-
-          Create a detailed 15-20 minute Hindi documentary script.
-
-          REQUIREMENTS:
-
-          1. Natural, fluent spoken Hindi.
-          2. Powerful opening hook.
-          3. Detailed storytelling with chapters.
-          4. Explain background and context.
-          5. Include important dates, names and events.
-          6. Never invent facts, sources or quotations.
-          7. Clearly mark uncertain information.
-          8. Add [VISUAL: ...] instructions throughout.
-          9. Include smooth transitions between sections.
-          10. End with a memorable conclusion.
-
-          IMPORTANT:
-          Return the complete voiceover script.
-          Do not return an outline or research notes.
-          """
-
-          response = requests.post(
-              url,
-              headers={"x-goog-api-key": key},
-              json={
-                  "contents": [
-                      {
-                          "parts": [
-                              {"text": prompt}
-                          ]
-                      }
-                  ],
-                  "generationConfig": {
-                      "temperature": 0.7,
-                      "maxOutputTokens": 12000
-                  }
-              },
-              timeout=300
-          )
-
-          if response.status_code != 200:
-              print("GEMINI API ERROR:")
-              print(response.text)
-              response.raise_for_status()
-
-          data = response.json()
-
-          candidates = data.get("candidates", [])
-
-          if not candidates:
-              raise RuntimeError("Gemini returned no candidates")
-
-          parts = candidates[0]["content"]["parts"]
-          script = "\n".join(
-              p["text"] for p in parts if "text" in p
-          )
-
-          if not script.strip():
-              raise RuntimeError("Generated script is empty")
 
           os.makedirs("output", exist_ok=True)
 
-          with open(
-              "output/documentary-script.md",
-              "w",
-              encoding="utf-8"
-          ) as f:
+          # STEP 1: Generate documentary script
+          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+
+          prompt = f"""
+          Write a detailed 15-20 minute Hindi documentary script.
+          Topic: {topic}
+
+          Requirements:
+          - Natural spoken Hindi.
+          - Powerful opening hook.
+          - Detailed chapters and storytelling.
+          - Accurate facts, dates and names.
+          - Never invent sources or quotations.
+          - Mark uncertain information.
+          - Add [VISUAL: ...] directions.
+          - Smooth transitions and memorable ending.
+          - Return complete voiceover script, not an outline.
+          """
+
+          response = None
+
+          for attempt in range(4):
+              response = requests.post(
+                  url,
+                  headers={"x-goog-api-key": key},
+                  json={
+                      "contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {
+                          "temperature": 0.7,
+                          "maxOutputTokens": 12000
+                      }
+                  },
+                  timeout=300
+              )
+
+              if response.status_code == 503 and attempt < 3:
+                  time.sleep(10 * (attempt + 1))
+                  continue
+
+              response.raise_for_status()
+              break
+
+          data = response.json()
+          script = "\n".join(
+              p["text"]
+              for p in data["candidates"][0]["content"]["parts"]
+              if "text" in p
+          )
+
+          if not script.strip():
+              raise RuntimeError("Script is empty")
+
+          with open("output/documentary-script.md", "w", encoding="utf-8") as f:
               f.write(script)
 
-          print("Documentary script generated successfully!")
-          print("Characters:", len(script))
+          print("Script generated:", len(script), "characters")
+
+          # STEP 2: Generate Hindi voiceover
+          client = genai.Client(
+              api_key=key,
+              http_options=types.HttpOptions(api_version="v1beta")
+          )
+
+          # Keep first test short to verify API and audio output.
+          # Full-script narration will be added after this test succeeds.
+          text_to_speak = script[:2500]
+
+          contents = [
+              types.Content(
+                  role="user",
+                  parts=[
+                      types.Part.from_text(
+                          text="Read the following Hindi documentary narration naturally and clearly. Do not add or change words:\n\n" + text_to_speak
+                      )
+                  ]
+              )
+          ]
+
+          config = types.GenerateContentConfig(
+              temperature=0.5,
+              response_modalities=["AUDIO"],
+              speech_config=types.SpeechConfig(
+                  voice_config=types.VoiceConfig(
+                      prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                          voice_name="Riko"
+                      )
+                  )
+              )
+          )
+
+          audio_data = bytearray()
+          mime_type = ""
+
+          for attempt in range(3):
+              try:
+                  for chunk in client.models.generate_content_stream(
+                      model="gemini-3.8-flash-tts",
+                      contents=contents,
+                      config=config
+                  ):
+                      if not chunk.parts:
+                          continue
+
+                      for part in chunk.parts:
+                          if part.inline_data and part.inline_data.data:
+                              audio_data.extend(part.inline_data.data)
+                              mime_type = part.inline_data.mime_type or mime_type
+                  break
+              except Exception:
+                  if attempt == 2:
+                      raise
+                  time.sleep(10 * (attempt + 1))
+
+          if not audio_data:
+              raise RuntimeError("No audio received from Gemini TTS")
+
+          # Convert raw PCM audio to WAV when needed
+          if mime_type.startswith("audio/L"):
+              match = re.search(r"audio/L(\d+)", mime_type)
+              bits = int(match.group(1)) if match else 16
+
+              rate_match = re.search(r"rate=(\d+)", mime_type)
+              rate = int(rate_match.group(1)) if rate_match else 24000
+
+              if bits != 16:
+                  raise RuntimeError("Unexpected audio bit depth: " + str(bits))
+
+              with wave.open("output/documentary-voice.wav", "wb") as wav:
+                  wav.setnchannels(1)
+                  wav.setsampwidth(2)
+                  wav.setframerate(rate)
+                  wav.writeframes(bytes(audio_data))
+
+          elif mime_type == "audio/wav":
+              with open("output/documentary-voice.wav", "wb") as f:
+                  f.write(audio_data)
+          else:
+              raise RuntimeError("Unexpected audio format: " + mime_type)
+
+          print("Hindi voice generated successfully!")
           PY
 
-      - name: Upload Documentary Script
+      - name: Upload Documentary Files
         uses: actions/upload-artifact@v4
         with:
-          name: documentary-script
-          path: output/documentary-script.md
+          name: discovery-room-output
+          path: output/
           
