@@ -115,7 +115,7 @@ jobs:
 
           print("Original script generated:", len(script), "characters")
 
-          # STEP 2: Extract narration only using Gemini
+          # STEP 2: Extract narration only
           clean_prompt = f"""
           You are a professional documentary script editor.
 
@@ -123,21 +123,17 @@ jobs:
           documentary script below.
 
           IMPORTANT RULES:
-          1. Remove all chapter titles and headings, even if they are
-             written as ordinary text without Markdown symbols.
-          2. Remove section names, subheadings and labels.
+          1. Remove all chapter titles and headings.
+          2. Remove section names and subheadings.
           3. Remove all [VISUAL: ...] directions.
-          4. Remove camera instructions, scene descriptions and
-             editing instructions.
+          4. Remove camera and editing instructions.
           5. Remove labels such as Voiceover, Narrator and Visual.
-          6. Remove bullet points that are production notes, not spoken narration.
+          6. Remove production notes and non-spoken bullet points.
           7. Keep every actual spoken sentence and paragraph.
-          8. Preserve the original Hindi wording. Do not summarize,
-             rewrite, shorten or add new information.
-          9. Keep spoken dialogue and quotations that are part of narration.
-          10. Do not add an introduction, explanation, title or conclusion
-              of your own.
-          11. Output only the clean narration, ready for text-to-speech.
+          8. Preserve original Hindi wording.
+          9. Do not summarize, rewrite or shorten.
+          10. Do not add any new information.
+          11. Output only clean narration.
 
           DOCUMENTARY SCRIPT:
           {script}
@@ -155,7 +151,7 @@ jobs:
 
           if len(narration) < 500:
               raise RuntimeError(
-                  "Clean narration seems too short. Stopping to protect output."
+                  "Clean narration seems too short. Stopping."
               )
 
           with open("output/narration-only.txt", "w", encoding="utf-8") as f:
@@ -163,25 +159,36 @@ jobs:
 
           print("Clean narration generated:", len(narration), "characters")
 
-          # STEP 3: Generate Hindi voice
+          # STEP 3: Generate natural Hindi documentary voice
           client = genai.Client(
               api_key=key,
               http_options=types.HttpOptions(api_version="v1beta")
           )
 
-          # First integration test: first 2500 narration characters
+          # Current voice test: first 2500 characters only
           text_to_speak = narration[:2500]
+
+          voice_style = """
+          Natural Hindi documentary narrator.
+          Warm, rich, clear and realistic human-like voice.
+          Medium-low pitch with a mature, confident tone.
+          Speak fluent Indian Hindi with accurate pronunciation.
+          Use a measured, conversational pace.
+          Add subtle emotional variation where the story needs it.
+          Use natural sentence rhythm and breathing pauses.
+          Keep the delivery engaging and immersive.
+          Avoid robotic, monotone, exaggerated or theatrical delivery.
+          Do not rush sentences or over-dramatize suspense.
+          """
 
           contents = [
               types.Content(
                   role="user",
                   parts=[
-                      types.Part.from_text(
-                          text=(
-                              "Read only the following Hindi narration "
-                              "naturally and clearly. Do not add headings, "
-                              "explanations or extra words:\n\n"
-                              + text_to_speak
+                      types.Part(
+                          text=text_to_speak,
+                          speech_metadata=types.SpeechMetadata(
+                              style=voice_style
                           )
                       )
                   ]
