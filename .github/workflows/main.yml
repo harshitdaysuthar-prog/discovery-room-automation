@@ -1,3 +1,4 @@
+
 name: Discovery Room Automation
 
 on:
@@ -24,6 +25,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install dependencies
+        run: pip install requests
+
       - name: Generate Hindi documentary script
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -36,32 +40,37 @@ jobs:
           topic = os.environ["TOPIC"]
           key = os.environ["GEMINI_API_KEY"]
 
-          prompt = f"""
-          Create a detailed, factual Hindi documentary script on: {topic}
+          if not key:
+              raise ValueError("GEMINI_API_KEY secret is missing")
 
-          Requirements:
-          - Language: natural spoken Hindi.
-          - Target duration: 15-20 minutes.
-          - Strong opening hook.
-          - Detailed storytelling with clear sections.
-          - Include dates, names and verified facts.
-          - Never invent facts or quotations.
-          - Mark claims that need further verification.
-          - Add visual suggestions in [VISUAL: ...].
-          - End with a meaningful conclusion.
-          - Output the complete voiceover script.
+          prompt = f"""
+          Write a detailed Hindi documentary voiceover script
+          on the topic: {topic}
+
+          Target duration: 15-20 minutes.
+          Use natural spoken Hindi.
+          Start with a powerful hook.
+          Explain the subject in detailed chapters.
+          Include accurate dates, names and facts.
+          Never invent facts or quotations.
+          Mark uncertain claims for verification.
+          Add [VISUAL: ...] suggestions throughout.
+          End with a meaningful conclusion.
+          Return the complete script, not research notes.
           """
 
           url = (
               "https://generativelanguage.googleapis.com/v1beta/"
               "models/gemini-2.5-flash:generateContent"
-              f"?key={key}"
           )
 
           response = requests.post(
               url,
+              headers={"x-goog-api-key": key},
               json={
-                  "contents": [{"parts": [{"text": prompt}]}],
+                  "contents": [
+                      {"parts": [{"text": prompt}]}
+                  ],
                   "generationConfig": {
                       "temperature": 0.7,
                       "maxOutputTokens": 12000
@@ -69,15 +78,22 @@ jobs:
               },
               timeout=300
           )
+
           response.raise_for_status()
           data = response.json()
+
           script = data["candidates"][0]["content"]["parts"][0]["text"]
 
           os.makedirs("output", exist_ok=True)
-          with open("output/documentary-script.md", "w", encoding="utf-8") as f:
-              f.write(script)
 
-          print("Script generated successfully.")
+          with open(
+              "output/documentary-script.md",
+              "w",
+              encoding="utf-8"
+          ) as file:
+              file.write(script)
+
+          print("Documentary script generated successfully!")
           PY
 
       - name: Save generated script
@@ -85,3 +101,4 @@ jobs:
         with:
           name: documentary-script
           path: output/documentary-script.md
+          
