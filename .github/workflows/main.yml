@@ -28,7 +28,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests google-genai
 
-      - name: Generate Script and Hindi Voice
+      - name: Generate Script, Clean Narration and Hindi Voice
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOPIC: ${{ inputs.topic }}
@@ -47,111 +47,121 @@ jobs:
 
           os.makedirs("output", exist_ok=True)
 
-          # STEP 1: Generate documentary script
           url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
 
-          prompt = f"""
+          def generate_text(prompt, max_tokens=12000):
+              for attempt in range(4):
+                  response = requests.post(
+                      url,
+                      headers={"x-goog-api-key": key},
+                      json={
+                          "contents": [
+                              {"parts": [{"text": prompt}]}
+                          ],
+                          "generationConfig": {
+                              "temperature": 0.3,
+                              "maxOutputTokens": max_tokens
+                          }
+                      },
+                      timeout=300
+                  )
+
+                  if response.status_code == 503 and attempt < 3:
+                      time.sleep(10 * (attempt + 1))
+                      continue
+
+                  response.raise_for_status()
+                  data = response.json()
+
+                  if not data.get("candidates"):
+                      raise RuntimeError("Gemini returned no text candidate")
+
+                  result = "\n".join(
+                      part["text"]
+                      for part in data["candidates"][0]["content"]["parts"]
+                      if "text" in part
+                  )
+
+                  if not result.strip():
+                      raise RuntimeError("Gemini returned empty text")
+
+                  return result
+
+              raise RuntimeError("Gemini request failed after retries")
+
+          # STEP 1: Generate documentary script
+          script_prompt = f"""
           Write a detailed 15-20 minute Hindi documentary script.
+
           Topic: {topic}
 
           Requirements:
           - Natural spoken Hindi.
           - Powerful opening hook.
-          - Detailed storytelling and chapters.
+          - Detailed storytelling.
           - Accurate facts, dates and names.
           - Never invent sources or quotations.
           - Mark uncertain information.
           - Add [VISUAL: ...] directions separately.
+          - Use chapter headings to organize the script.
           - Smooth transitions and memorable ending.
-          - Return complete script, not an outline.
-          - Clearly separate headings, visual directions and narration.
+          - Return a complete script, not an outline.
           """
 
-          response = None
-
-          for attempt in range(4):
-              response = requests.post(
-                  url,
-                  headers={"x-goog-api-key": key},
-                  json={
-                      "contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {
-                          "temperature": 0.7,
-                          "maxOutputTokens": 12000
-                      }
-                  },
-                  timeout=300
-              )
-
-              if response.status_code == 503 and attempt < 3:
-                  time.sleep(10 * (attempt + 1))
-                  continue
-
-              response.raise_for_status()
-              break
-
-          data = response.json()
-          script = "\n".join(
-              p["text"]
-              for p in data["candidates"][0]["content"]["parts"]
-              if "text" in p
-          )
-
-          if not script.strip():
-              raise RuntimeError("Script is empty")
+          script = generate_text(script_prompt)
 
           with open("output/documentary-script.md", "w", encoding="utf-8") as f:
               f.write(script)
 
-          print("Script generated:", len(script), "characters")
+          print("Original script generated:", len(script), "characters")
 
-          # STEP 2: Clean script for narration only
-          narration = script
+          # STEP 2: Extract narration only using Gemini
+          clean_prompt = f"""
+          You are a professional documentary script editor.
 
-          # Remove visual directions
+          Extract ONLY the exact spoken narrator narration from the
+          documentary script below.
+
+          IMPORTANT RULES:
+          1. Remove all chapter titles and headings, even if they are
+             written as ordinary text without Markdown symbols.
+          2. Remove section names, subheadings and labels.
+          3. Remove all [VISUAL: ...] directions.
+          4. Remove camera instructions, scene descriptions and
+             editing instructions.
+          5. Remove labels such as Voiceover, Narrator and Visual.
+          6. Remove bullet points that are production notes, not spoken narration.
+          7. Keep every actual spoken sentence and paragraph.
+          8. Preserve the original Hindi wording. Do not summarize,
+             rewrite, shorten or add new information.
+          9. Keep spoken dialogue and quotations that are part of narration.
+          10. Do not add an introduction, explanation, title or conclusion
+              of your own.
+          11. Output only the clean narration, ready for text-to-speech.
+
+          DOCUMENTARY SCRIPT:
+          {script}
+          """
+
+          narration = generate_text(clean_prompt)
+
           narration = re.sub(
-              r'\[VISUAL:.*?\]',
+              r'```(?:text|markdown)?',
               '',
               narration,
-              flags=re.IGNORECASE | re.DOTALL
+              flags=re.IGNORECASE
           )
+          narration = narration.replace("```", "").strip()
 
-          # Remove markdown headings
-          narration = re.sub(
-              r'(?m)^\s*#{1,6}\s+.*$',
-              '',
-              narration
-          )
-
-          # Remove chapter heading lines
-          narration = re.sub(
-              r'(?im)^\s*(अध्याय|chapter)\s*[-:.\d]*.*$',
-              '',
-              narration
-          )
-
-          # Remove common voiceover labels
-          narration = re.sub(
-              r'(?im)^\s*(वॉयसओवर|voiceover|narrator)\s*:\s*',
-              '',
-              narration
-          )
-
-          # Remove markdown formatting
-          narration = re.sub(r'[*_`#]', '', narration)
-
-          # Clean extra spaces and blank lines
-          narration = re.sub(r'[ \t]+', ' ', narration)
-          narration = re.sub(r'\n{3,}', '\n\n', narration)
-          narration = narration.strip()
-
-          if not narration:
-              raise RuntimeError("Clean narration is empty")
+          if len(narration) < 500:
+              raise RuntimeError(
+                  "Clean narration seems too short. Stopping to protect output."
+              )
 
           with open("output/narration-only.txt", "w", encoding="utf-8") as f:
               f.write(narration)
 
-          print("Narration cleaned:", len(narration), "characters")
+          print("Clean narration generated:", len(narration), "characters")
 
           # STEP 3: Generate Hindi voice
           client = genai.Client(
@@ -159,7 +169,7 @@ jobs:
               http_options=types.HttpOptions(api_version="v1beta")
           )
 
-          # Integration test: first 2500 narration characters
+          # First integration test: first 2500 narration characters
           text_to_speak = narration[:2500]
 
           contents = [
@@ -167,7 +177,12 @@ jobs:
                   role="user",
                   parts=[
                       types.Part.from_text(
-                          text="Read the following Hindi narration naturally and clearly. Speak only the provided words. Do not add headings, explanations or extra words:\n\n" + text_to_speak
+                          text=(
+                              "Read only the following Hindi narration "
+                              "naturally and clearly. Do not add headings, "
+                              "explanations or extra words:\n\n"
+                              + text_to_speak
+                          )
                       )
                   ]
               )
@@ -201,8 +216,11 @@ jobs:
                       for part in chunk.parts:
                           if part.inline_data and part.inline_data.data:
                               audio_data.extend(part.inline_data.data)
-                              mime_type = part.inline_data.mime_type or mime_type
+                              mime_type = (
+                                  part.inline_data.mime_type or mime_type
+                              )
                   break
+
               except Exception:
                   if attempt == 2:
                       raise
@@ -213,14 +231,21 @@ jobs:
 
           # STEP 4: Convert audio to WAV
           if mime_type.lower().startswith("audio/l"):
-              match = re.search(r"audio/l(\d+)", mime_type, re.IGNORECASE)
+              match = re.search(
+                  r"audio/l(\d+)",
+                  mime_type,
+                  re.IGNORECASE
+              )
+
               bits = int(match.group(1)) if match else 16
 
               rate_match = re.search(r"rate=(\d+)", mime_type)
               rate = int(rate_match.group(1)) if rate_match else 24000
 
               if bits != 16:
-                  raise RuntimeError("Unexpected audio bit depth: " + str(bits))
+                  raise RuntimeError(
+                      "Unexpected audio bit depth: " + str(bits)
+                  )
 
               with wave.open("output/documentary-voice.wav", "wb") as wav:
                   wav.setnchannels(1)
@@ -233,11 +258,13 @@ jobs:
                   f.write(audio_data)
 
           else:
-              raise RuntimeError("Unexpected audio format: " + mime_type)
+              raise RuntimeError(
+                  "Unexpected audio format: " + mime_type
+              )
 
           print("Hindi voice generated successfully!")
           print("Audio format:", mime_type)
-          print("Audio characters:", len(text_to_speak))
+          print("Voice characters:", len(text_to_speak))
           PY
 
       - name: Upload Documentary Files
