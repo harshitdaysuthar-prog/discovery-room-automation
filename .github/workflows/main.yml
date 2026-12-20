@@ -1,0 +1,87 @@
+name: Discovery Room Automation
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Documentary topic"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate Hindi documentary script
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TOPIC: ${{ inputs.topic }}
+        run: |
+          python - <<'PY'
+          import os
+          import requests
+
+          topic = os.environ["TOPIC"]
+          key = os.environ["GEMINI_API_KEY"]
+
+          prompt = f"""
+          Create a detailed, factual Hindi documentary script on: {topic}
+
+          Requirements:
+          - Language: natural spoken Hindi.
+          - Target duration: 15-20 minutes.
+          - Strong opening hook.
+          - Detailed storytelling with clear sections.
+          - Include dates, names and verified facts.
+          - Never invent facts or quotations.
+          - Mark claims that need further verification.
+          - Add visual suggestions in [VISUAL: ...].
+          - End with a meaningful conclusion.
+          - Output the complete voiceover script.
+          """
+
+          url = (
+              "https://generativelanguage.googleapis.com/v1beta/"
+              "models/gemini-2.5-flash:generateContent"
+              f"?key={key}"
+          )
+
+          response = requests.post(
+              url,
+              json={
+                  "contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {
+                      "temperature": 0.7,
+                      "maxOutputTokens": 12000
+                  }
+              },
+              timeout=300
+          )
+          response.raise_for_status()
+          data = response.json()
+          script = data["candidates"][0]["content"]["parts"][0]["text"]
+
+          os.makedirs("output", exist_ok=True)
+          with open("output/documentary-script.md", "w", encoding="utf-8") as f:
+              f.write(script)
+
+          print("Script generated successfully.")
+          PY
+
+      - name: Save generated script
+        uses: actions/upload-artifact@v4
+        with:
+          name: documentary-script
+          path: output/documentary-script.md
