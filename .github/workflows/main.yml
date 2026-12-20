@@ -28,7 +28,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
-      - name: Generate Hindi documentary script
+      - name: Generate Hindi Documentary
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOPIC: ${{ inputs.topic }}
@@ -38,38 +38,48 @@ jobs:
           import requests
 
           topic = os.environ["TOPIC"]
-          key = os.environ["GEMINI_API_KEY"]
+          key = os.environ.get("GEMINI_API_KEY")
 
           if not key:
               raise ValueError("GEMINI_API_KEY secret is missing")
 
+          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+
           prompt = f"""
-          Write a detailed Hindi documentary voiceover script
-          on the topic: {topic}
+          You are an expert Hindi documentary writer and researcher.
 
-          Target duration: 15-20 minutes.
-          Use natural spoken Hindi.
-          Start with a powerful hook.
-          Explain the subject in detailed chapters.
-          Include accurate dates, names and facts.
-          Never invent facts or quotations.
-          Mark uncertain claims for verification.
-          Add [VISUAL: ...] suggestions throughout.
-          End with a meaningful conclusion.
-          Return the complete script, not research notes.
+          TOPIC: {topic}
+
+          Create a detailed 15-20 minute Hindi documentary script.
+
+          REQUIREMENTS:
+
+          1. Natural, fluent spoken Hindi.
+          2. Powerful opening hook.
+          3. Detailed storytelling with chapters.
+          4. Explain background and context.
+          5. Include important dates, names and events.
+          6. Never invent facts, sources or quotations.
+          7. Clearly mark uncertain information.
+          8. Add [VISUAL: ...] instructions throughout.
+          9. Include smooth transitions between sections.
+          10. End with a memorable conclusion.
+
+          IMPORTANT:
+          Return the complete voiceover script.
+          Do not return an outline or research notes.
           """
-
-          url = (
-              "https://generativelanguage.googleapis.com/v1beta/"
-              "models/gemini-2.5-flash:generateContent"
-          )
 
           response = requests.post(
               url,
               headers={"x-goog-api-key": key},
               json={
                   "contents": [
-                      {"parts": [{"text": prompt}]}
+                      {
+                          "parts": [
+                              {"text": prompt}
+                          ]
+                      }
                   ],
                   "generationConfig": {
                       "temperature": 0.7,
@@ -79,10 +89,25 @@ jobs:
               timeout=300
           )
 
-          response.raise_for_status()
+          if response.status_code != 200:
+              print("GEMINI API ERROR:")
+              print(response.text)
+              response.raise_for_status()
+
           data = response.json()
 
-          script = data["candidates"][0]["content"]["parts"][0]["text"]
+          candidates = data.get("candidates", [])
+
+          if not candidates:
+              raise RuntimeError("Gemini returned no candidates")
+
+          parts = candidates[0]["content"]["parts"]
+          script = "\n".join(
+              p["text"] for p in parts if "text" in p
+          )
+
+          if not script.strip():
+              raise RuntimeError("Generated script is empty")
 
           os.makedirs("output", exist_ok=True)
 
@@ -90,13 +115,14 @@ jobs:
               "output/documentary-script.md",
               "w",
               encoding="utf-8"
-          ) as file:
-              file.write(script)
+          ) as f:
+              f.write(script)
 
           print("Documentary script generated successfully!")
+          print("Characters:", len(script))
           PY
 
-      - name: Save generated script
+      - name: Upload Documentary Script
         uses: actions/upload-artifact@v4
         with:
           name: documentary-script
