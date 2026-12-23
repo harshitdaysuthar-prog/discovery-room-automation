@@ -28,7 +28,28 @@ jobs:
       - name: Install dependencies
         run: pip install requests google-genai
 
-      - name: Generate Documentary and Full Voiceover
+      - name: Prepare topic cache key
+        id: topic
+        env:
+          TOPIC: ${{ inputs.topic }}
+        run: |
+          python - <<'PY'
+          import os, hashlib
+          topic = os.environ["TOPIC"].strip().lower()
+          value = hashlib.sha256(topic.encode()).hexdigest()[:16]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("hash=" + value + "\n")
+          PY
+
+      - name: Restore previous progress
+        uses: actions/cache@v4
+        with:
+          path: output/
+          key: discovery-${{ steps.topic.outputs.hash }}-${{ github.run_id }}
+          restore-keys: |
+            discovery-${{ steps.topic.outputs.hash }}-
+
+      - name: Generate script and resume voiceover
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TOPIC: ${{ inputs.topic }}
@@ -36,112 +57,114 @@ jobs:
           python - <<'PY'
           import os
           import re
-          import time
-          import wave
           import io
+          import wave
+          import time
           import requests
           from google import genai
           from google.genai import types
 
           key = os.environ["GEMINI_API_KEY"]
-          topic = os.environ["TOPIC"]
-          os.makedirs("output", exist_ok=True)
+          topic = os.environ["TOPIC"].strip()
 
-          # 1. Generate documentary script
-          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+          os.makedirs("output/voice_chunks", exist_ok=True)
 
-          prompt = f"""
-          Write a detailed 15-20 minute Hindi documentary script.
+          script_path = "output/documentary-script.md"
+          narration_path = "output/narration-only.txt"
 
-          Topic: {topic}
+          # 1. Generate script only if it is not already saved
+          if not os.path.exists(narration_path):
+              print("Generating new documentary script...")
 
-          Requirements:
-          - Natural spoken Hindi.
-          - Powerful opening hook.
-          - Detailed storytelling and explanations.
-          - Accurate facts, dates and names.
-          - Never invent sources or quotations.
-          - Mark uncertain information.
-          - Add [VISUAL: ...] directions separately.
-          - Use chapter headings.
-          - Smooth transitions and memorable ending.
-          - Return a complete script, not an outline.
-          """
-
-          response = requests.post(
-              url,
-              headers={"x-goog-api-key": key},
-              json={
-                  "contents": [{"parts": [{"text": prompt}]}],
-                  "generationConfig": {
-                      "temperature": 0.3,
-                      "maxOutputTokens": 12000
-                  }
-              },
-              timeout=300
-          )
-          response.raise_for_status()
-          data = response.json()
-
-          script = "\n".join(
-              p["text"]
-              for p in data["candidates"][0]["content"]["parts"]
-              if "text" in p
-          )
-
-          if len(script) < 3000:
-              raise RuntimeError("Documentary script is incomplete")
-
-          with open("output/documentary-script.md", "w", encoding="utf-8") as f:
-              f.write(script)
-
-          print("Script characters:", len(script))
-
-          # 2. Extract narrator voiceover
-          narration_parts = []
-          collecting = False
-
-          for line in script.splitlines():
-              stripped = line.strip()
-
-              if re.search(r'सूत्रधार\s*\(VO\)\s*:', stripped, re.I):
-                  collecting = True
-                  continue
-
-              if not collecting:
-                  continue
-
-              if (
-                  stripped.startswith("[VISUAL")
-                  or stripped.startswith("[संगीत")
-                  or stripped.startswith("[ध्वनि")
-                  or stripped.startswith("**[")
-                  or stripped.startswith("###")
-                  or stripped.startswith("---")
-              ):
-                  collecting = False
-                  continue
-
-              if stripped:
-                  cleaned = re.sub(r'^\*\*|\*\*$', '', stripped)
-                  cleaned = re.sub(r'^\*|\*$', '', cleaned)
-                  narration_parts.append(cleaned)
-
-          narration = "\n".join(narration_parts).strip()
-          narration = re.sub(r'\n{3,}', '\n\n', narration)
-
-          if len(narration) < 3000:
-              raise RuntimeError(
-                  "Narration extraction incomplete: "
-                  + str(len(narration)) + " characters"
+              url = (
+                  "https://generativelanguage.googleapis.com/"
+                  "v1beta/models/gemini-3.8-flash:generateContent"
               )
 
-          with open("output/narration-only.txt", "w", encoding="utf-8") as f:
-              f.write(narration)
+              prompt = f"""
+              Write a detailed 15-20 minute Hindi documentary script.
+
+              Topic: {topic}
+
+              Requirements:
+              - Natural spoken Hindi.
+              - Powerful opening hook.
+              - Detailed storytelling and explanations.
+              - Accurate facts, dates and names.
+              - Never invent sources or quotations.
+              - Mark uncertain information.
+              - Add [VISUAL: ...] directions separately.
+              - Use chapter headings.
+              - Every spoken paragraph must begin with:
+                सूत्रधार (VO):
+              - Visual and sound directions must be separate.
+              - Return a complete script, not an outline.
+              """
+
+              response = requests.post(
+                  url,
+                  headers={"x-goog-api-key": key},
+                  json={
+                      "contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {
+                          "temperature": 0.3,
+                          "maxOutputTokens": 12000
+                      }
+                  },
+                  timeout=300
+              )
+
+              response.raise_for_status()
+              data = response.json()
+
+              script = "\n".join(
+                  p["text"]
+                  for p in data["candidates"][0]["content"]["parts"]
+                  if "text" in p
+              )
+
+              if len(script) < 3000:
+                  raise RuntimeError("Script is incomplete")
+
+              with open(script_path, "w", encoding="utf-8") as f:
+                  f.write(script)
+
+              narration_parts = []
+
+              for line in script.splitlines():
+                  line = line.strip()
+
+                  match = re.match(
+                      r"^\**\s*सूत्रधार\s*\(VO\)\s*:\s*(.*)",
+                      line,
+                      re.I
+                  )
+
+                  if match:
+                      spoken = match.group(1).strip()
+                      if spoken:
+                          narration_parts.append(spoken)
+
+              narration = "\n".join(narration_parts).strip()
+
+              if len(narration) < 3000:
+                  raise RuntimeError(
+                      "Narration extraction incomplete: "
+                      + str(len(narration))
+                  )
+
+              with open(narration_path, "w", encoding="utf-8") as f:
+                  f.write(narration)
+
+          else:
+              print("Using saved narration. Script generation skipped.")
+
+          with open(narration_path, encoding="utf-8") as f:
+              narration = f.read().strip()
 
           print("Narration characters:", len(narration))
 
-          # 3. Split narration into manageable chunks
+          # 2. Split narration into stable chunks
           def split_text(text, limit=1800):
               sentences = re.split(r'(?<=[।.!?])\s+', text)
               chunks = []
@@ -176,13 +199,9 @@ jobs:
               return chunks
 
           chunks = split_text(narration)
+          print("Total chunks:", len(chunks))
 
-          if not chunks:
-              raise RuntimeError("No narration chunks created")
-
-          print("Total voiceover chunks:", len(chunks))
-
-          # 4. Generate audio for every chunk
+          # 3. Configure TTS
           client = genai.Client(
               api_key=key,
               http_options=types.HttpOptions(api_version="v1beta")
@@ -200,123 +219,127 @@ jobs:
               )
           )
 
-          all_audio_frames = []
-          sample_rate = None
-          channels = None
-          sample_width = 2
-
+          # 4. Generate only missing chunks
           for index, chunk_text in enumerate(chunks, start=1):
-              print(f"Generating voice chunk {index}/{len(chunks)}")
+              chunk_path = (
+                  f"output/voice_chunks/chunk_{index:03d}.wav"
+              )
+
+              if os.path.exists(chunk_path):
+                  print(f"Skipping completed chunk {index}/{len(chunks)}")
+                  continue
+
+              print(f"Generating chunk {index}/{len(chunks)}")
+
+              contents = [
+                  types.Content(
+                      role="user",
+                      parts=[types.Part.from_text(text=chunk_text)]
+                  )
+              ]
 
               audio_data = bytearray()
               mime_type = ""
 
-              for attempt in range(4):
-                  audio_data = bytearray()
-                  mime_type = ""
+              for item in client.models.generate_content_stream(
+                  model="gemini-3.8-flash-tts",
+                  contents=contents,
+                  config=config
+              ):
+                  if not item.parts:
+                      continue
 
-                  try:
-                      contents = [
-                          types.Content(
-                              role="user",
-                              parts=[types.Part.from_text(text=chunk_text)]
+                  for part in item.parts:
+                      if part.inline_data and part.inline_data.data:
+                          audio_data.extend(part.inline_data.data)
+                          mime_type = (
+                              part.inline_data.mime_type or mime_type
                           )
-                      ]
 
-                      for item in client.models.generate_content_stream(
-                          model="gemini-3.8-flash-tts",
-                          contents=contents,
-                          config=config
-                      ):
-                          if not item.parts:
-                              continue
+              if not audio_data:
+                  raise RuntimeError(
+                      f"No audio received for chunk {index}"
+                  )
 
-                          for part in item.parts:
-                              if part.inline_data and part.inline_data.data:
-                                  audio_data.extend(part.inline_data.data)
-                                  mime_type = (
-                                      part.inline_data.mime_type or mime_type
-                                  )
-
-                      if audio_data:
-                          break
-
-                      raise RuntimeError("No audio received for this chunk")
-
-                  except Exception as error:
-                      print("Chunk attempt failed:", str(error)[:300])
-                      if attempt == 3:
-                          raise
-                      time.sleep(10 * (attempt + 1))
-
-              # Decode audio chunk
+              # Save each chunk separately immediately
               if mime_type.lower().startswith("audio/l"):
+                  rate_match = re.search(r"rate=(\d+)", mime_type)
+                  channel_match = re.search(r"channels=(\d+)", mime_type)
+
+                  rate = int(rate_match.group(1)) if rate_match else 24000
+                  channels = (
+                      int(channel_match.group(1))
+                      if channel_match else 1
+                  )
+
                   bits_match = re.search(r"audio/l(\d+)", mime_type, re.I)
                   bits = int(bits_match.group(1)) if bits_match else 16
 
-                  rate_match = re.search(r"rate=(\d+)", mime_type)
-                  rate = int(rate_match.group(1)) if rate_match else 24000
-
-                  channel_match = re.search(r"channels=(\d+)", mime_type)
-                  ch = int(channel_match.group(1)) if channel_match else 1
-
                   if bits != 16:
-                      raise RuntimeError("Unsupported audio bit depth: " + mime_type)
+                      raise RuntimeError("Unsupported audio bit depth")
 
-                  if sample_rate is None:
-                      sample_rate = rate
-                      channels = ch
-                  elif sample_rate != rate or channels != ch:
-                      raise RuntimeError("Audio format changed between chunks")
+                  if len(audio_data) % (2 * channels) != 0:
+                      raise RuntimeError("Invalid PCM audio length")
 
-                  if len(audio_data) % (2 * ch) != 0:
-                      raise RuntimeError("Invalid PCM audio chunk length")
-
-                  all_audio_frames.append(bytes(audio_data))
+                  with wave.open(chunk_path, "wb") as wav:
+                      wav.setnchannels(channels)
+                      wav.setsampwidth(2)
+                      wav.setframerate(rate)
+                      wav.writeframes(bytes(audio_data))
 
               elif mime_type.lower().startswith("audio/wav"):
-                  with wave.open(io.BytesIO(bytes(audio_data)), "rb") as wav:
-                      rate = wav.getframerate()
-                      ch = wav.getnchannels()
-                      width = wav.getsampwidth()
-                      frames = wav.readframes(wav.getnframes())
-
-                  if width != 2:
-                      raise RuntimeError("Unsupported WAV sample width")
-
-                  if sample_rate is None:
-                      sample_rate = rate
-                      channels = ch
-                  elif sample_rate != rate or channels != ch:
-                      raise RuntimeError("Audio format changed between chunks")
-
-                  all_audio_frames.append(frames)
-
+                  with open(chunk_path, "wb") as f:
+                      f.write(audio_data)
               else:
-                  raise RuntimeError("Unexpected audio format: " + mime_type)
+                  raise RuntimeError(
+                      "Unexpected audio format: " + mime_type
+                  )
 
-              time.sleep(3)
+              print(f"Saved chunk {index}")
+              time.sleep(2)
 
-          # 5. Join all chunks into one WAV file
-          if not all_audio_frames:
-              raise RuntimeError("No audio chunks were generated")
+          # 5. Merge all saved chunks
+          final_path = "output/documentary-voice.wav"
+          audio_files = [
+              f"output/voice_chunks/chunk_{i:03d}.wav"
+              for i in range(1, len(chunks) + 1)
+          ]
 
-          with wave.open("output/documentary-voice.wav", "wb") as final_wav:
-              final_wav.setnchannels(channels)
-              final_wav.setsampwidth(sample_width)
-              final_wav.setframerate(sample_rate)
-              for frames in all_audio_frames:
-                  final_wav.writeframes(frames)
+          if not all(os.path.exists(p) for p in audio_files):
+              raise RuntimeError("Some voice chunks are still missing")
+
+          with wave.open(audio_files[0], "rb") as first:
+              params = first.getparams()
+
+          with wave.open(final_path, "wb") as final:
+              final.setnchannels(params.nchannels)
+              final.setsampwidth(params.sampwidth)
+              final.setframerate(params.framerate)
+
+              for path in audio_files:
+                  with wave.open(path, "rb") as part:
+                      if (
+                          part.getframerate() != params.framerate
+                          or part.getnchannels() != params.nchannels
+                          or part.getsampwidth() != params.sampwidth
+                      ):
+                          raise RuntimeError(
+                              "Audio format differs between chunks"
+                          )
+
+                      final.writeframes(part.readframes(part.getnframes()))
 
           print("FULL VOICEOVER GENERATED SUCCESSFULLY")
-          print("Chunks:", len(all_audio_frames))
-          print("Sample rate:", sample_rate)
-          print("Audio file: output/documentary-voice.wav")
+          print("Total chunks:", len(chunks))
+          print("Final audio:", final_path)
           PY
 
       - name: Upload Documentary Files
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: discovery-room-output
           path: output/
+          if-no-files-found: warn
+          retention-days: 7
           
