@@ -590,53 +590,97 @@ jobs:
           import re
           import json
           import time
+          import html
           import urllib.parse
           import urllib.request
-          import html
+          import urllib.error
 
           PLAN = "output/visual-plan.txt"
           SCRIPT = "output/documentary-script.md"
           OUT = "output/visual-assets"
+          API = "https://commons.wikimedia.org/w/api.php"
+
           os.makedirs(OUT, exist_ok=True)
 
+          HEADERS = {
+              "User-Agent": "DiscoveryRoomAutomation/1.0 (https://github.com/harshitdaysuthar-prog/discovery-room-automation)"
+          }
+
+          def request(url, attempts=5):
+              for attempt in range(attempts):
+                  try:
+                      req = urllib.request.Request(url, headers=HEADERS)
+                      with urllib.request.urlopen(req, timeout=45) as response:
+                          return response.read()
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (429, 503):
+                          raise
+                      wait = e.headers.get("Retry-After")
+                      try:
+                          delay = int(wait) if wait else 15 * (2 ** attempt)
+                      except ValueError:
+                          delay = 30
+                      delay = min(max(delay, 10), 300)
+                      print(f"Rate limited. Waiting {delay} seconds.")
+                      time.sleep(delay)
+                  except Exception:
+                      if attempt == attempts - 1:
+                          raise
+                      time.sleep(10 * (attempt + 1))
+              raise RuntimeError("Request retries exhausted")
+
           def get_json(url):
-              req = urllib.request.Request(
-                  url,
-                  headers={"User-Agent": "DiscoveryRoomAutomation/1.0"}
-              )
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return json.loads(r.read().decode("utf-8"))
+              return json.loads(request(url).decode("utf-8"))
 
           if os.path.exists(PLAN):
               with open(PLAN, encoding="utf-8") as f:
                   content = f.read()
+              scenes = re.findall(
+                  r"SCENE\s+\d+\s*\n(.*?)(?=\nSCENE\s+\d+|\Z)",
+                  content, re.S | re.I
+              )
           else:
               with open(SCRIPT, encoding="utf-8") as f:
                   content = f.read()
-
-          scenes = re.findall(
-              r"SCENE\s+\d+\s*\n(.*?)(?=\nSCENE\s+\d+|\Z)",
-              content,
-              re.S | re.I
-          )
-
-          if not scenes:
               scenes = re.findall(
                   r"\[VISUAL:\s*(.*?)\]",
-                  content,
-                  re.I | re.S
+                  content, re.I | re.S
               )
 
           if not scenes:
               raise RuntimeError("No visual scenes found")
 
+          stopwords = set("""
+          the a an and or of in on at to for with from by is are was were
+          this that scene show showing image visual cinematic documentary
+          shot footage camera background dramatic realistic wide close up
+          """.split())
+
+          def make_query(scene):
+              text = re.sub(r"\[.*?\]", " ", scene)
+              words = re.findall(r"[A-Za-z0-9]+", text.lower())
+              words = [w for w in words if w not in stopwords and len(w) > 2]
+              return " ".join(words[:8]) or "historical photograph"
+
+          def meta_value(meta, key):
+              value = meta.get(key, {}).get("value", "")
+              return html.unescape(re.sub(r"<[^>]*>", "", value)).strip()
+
+          def permitted_license(name):
+              n = name.lower().strip()
+              return (
+                  n == "cc0"
+                  or "public domain" in n
+                  or bool(re.match(r"cc by(?:-sa)?(?:\s|$)", n))
+              )
+
           credits = []
-          downloaded = 0
-          video_links = 0
+          total = 0
+          failures = 0
 
           for index, scene in enumerate(scenes, 1):
-              query = " ".join(scene.split())[:180]
-              print(f"Searching scene {index}: {query[:80]}")
+              query = make_query(scene)
+              print(f"Scene {index}/{len(scenes)}: {query}")
 
               params = {
                   "action": "query",
@@ -647,126 +691,108 @@ jobs:
                   "prop": "imageinfo",
                   "iiprop": "url|mime|size|extmetadata",
                   "iiurlwidth": "1280",
+                  "maxlag": "5",
                   "format": "json"
               }
 
-              url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+              url = API + "?" + urllib.parse.urlencode(params)
+              scene_entries = []
+              scene_downloads = 0
 
               try:
                   data = get_json(url)
                   pages = data.get("query", {}).get("pages", {})
-                  found = False
 
                   for page in pages.values():
-                      info_list = page.get("imageinfo", [])
-                      if not info_list:
-                          continue
-
-                      info = info_list[0]
-                      mime = info.get("mime", "")
-                      meta = info.get("extmetadata", {})
-
-                      def meta_value(key):
-                          return html.unescape(
-                              re.sub(
-                                  r"<[^>]+>",
-                                  "",
-                                  meta.get(key, {}).get("value", "")
-                              )
-                          ).strip()
-
-                      license_name = meta_value("LicenseShortName")
-                      license_url = meta_value("LicenseUrl")
-                      artist = meta_value("Artist")
-                      description_url = info.get("descriptionurl", "")
-                      media_url = info.get("url", "")
-
-                      allowed = (
-                          "cc0" in license_name.lower()
-                          or "public domain" in license_name.lower()
-                          or "cc by" in license_name.lower()
-                      )
-
-                      if not allowed:
-                          continue
-
-                      if mime.startswith("video/"):
-                          credits.append(
-                              f"SCENE {index}\n"
-                              f"Type: VIDEO LINK (not downloaded)\n"
-                              f"Title: {page.get('title')}\n"
-                              f"Creator: {artist}\n"
-                              f"License: {license_name} - {license_url}\n"
-                              f"File page: {description_url}\n"
-                          )
-                          video_links += 1
-                          found = True
+                      if scene_downloads >= 2:
                           break
 
+                      infos = page.get("imageinfo", [])
+                      if not infos:
+                          continue
+
+                      info = infos[0]
+                      mime = info.get("mime", "")
                       if not mime.startswith("image/"):
                           continue
 
                       if info.get("size", 0) > 15 * 1024 * 1024:
                           continue
 
-                      download_url = info.get("thumburl") or media_url
-                      if not download_url:
+                      meta = info.get("extmetadata", {})
+                      license_name = meta_value(meta, "LicenseShortName")
+                      license_url = meta_value(meta, "LicenseUrl")
+
+                      if not permitted_license(license_name):
                           continue
 
-                      req = urllib.request.Request(
-                          download_url,
-                          headers={"User-Agent": "DiscoveryRoomAutomation/1.0"}
-                      )
+                      artist = meta_value(meta, "Artist")
+                      credit = meta_value(meta, "Credit")
+                      page_url = info.get("descriptionurl", "")
+                      media_url = info.get("thumburl") or info.get("url")
 
-                      with urllib.request.urlopen(req, timeout=45) as response:
-                          file_data = response.read(15 * 1024 * 1024 + 1)
-
-                      if len(file_data) > 15 * 1024 * 1024:
+                      if not media_url:
                           continue
 
-                      ext = ".jpg"
-                      if "png" in mime:
-                          ext = ".png"
-                      elif "webp" in mime:
-                          ext = ".webp"
+                      try:
+                          file_data = request(media_url)
+                          if len(file_data) > 15 * 1024 * 1024:
+                              continue
 
-                      filename = f"scene-{index:03d}{ext}"
-                      with open(os.path.join(OUT, filename), "wb") as f:
-                          f.write(file_data)
+                          ext = ".jpg"
+                          if "png" in mime:
+                              ext = ".png"
+                          elif "webp" in mime:
+                              ext = ".webp"
+                          elif "gif" in mime:
+                              ext = ".gif"
 
-                      credits.append(
-                          f"SCENE {index}\n"
-                          f"Downloaded: {filename}\n"
-                          f"Title: {page.get('title')}\n"
-                          f"Creator: {artist}\n"
-                          f"License: {license_name} - {license_url}\n"
-                          f"File page: {description_url}\n"
-                      )
+                          filename = f"scene-{index:03d}-{scene_downloads+1}{ext}"
+                          with open(os.path.join(OUT, filename), "wb") as f:
+                              f.write(file_data)
 
-                      downloaded += 1
-                      found = True
-                      break
+                          scene_downloads += 1
+                          total += 1
 
-                  if not found:
-                      credits.append(
-                          f"SCENE {index}\nNo suitable licensed file found.\n"
-                      )
+                          scene_entries.append(
+                              f"Downloaded: {filename}\n"
+                              f"Title: {page.get('title')}\n"
+                              f"Creator: {artist}\n"
+                              f"Credit: {credit}\n"
+                              f"License: {license_name}\n"
+                              f"License URL: {license_url}\n"
+                              f"File page: {page_url}\n"
+                          )
+
+                          time.sleep(3)
+
+                      except Exception as e:
+                          print("Download issue:", str(e))
+
+                  if not scene_entries:
+                      scene_entries.append("No suitable licensed image found.\n")
 
               except Exception as e:
-                  print("Scene error:", str(e))
-                  credits.append(
-                      f"SCENE {index}\nSearch/download failed: {e}\n"
-                  )
+                  failures += 1
+                  scene_entries.append(f"Search failed: {e}\n")
 
-              time.sleep(1)
+              credits.append(
+                  f"SCENE {index}\nSearch: {query}\n"
+                  + "\n".join(scene_entries)
+              )
 
-          with open(os.path.join(OUT, "credits.txt"), "w", encoding="utf-8") as f:
-              f.write("\n".join(credits))
+              with open(os.path.join(OUT, "credits.txt"), "w", encoding="utf-8") as f:
+                  f.write("\n\n".join(credits))
+
+              time.sleep(8)
 
           print("Total scenes:", len(scenes))
-          print("Images downloaded:", downloaded)
-          print("Video links found:", video_links)
-          print("Visual collection completed.")
+          print("Images downloaded:", total)
+          print("Scene search failures:", failures)
+          print("Visual collection finished.")
+
+          if total == 0:
+              raise RuntimeError("No images downloaded. Check rate limits and search results.")
           PY
       - name: Upload Documentary Files
         if: always()
