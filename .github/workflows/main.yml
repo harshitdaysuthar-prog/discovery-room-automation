@@ -57,7 +57,6 @@ jobs:
           python - <<'PY'
           import os
           import re
-          import io
           import wave
           import time
           import requests
@@ -77,111 +76,141 @@ jobs:
 
               print("Generating documentary script...")
 
-              url = (
-                  "https://generativelanguage.googleapis.com/"
-                  "v1beta/models/gemini-3.8-flash:generateContent"
-              )
-
               prompt = f"""
-              Write a detailed Hindi documentary script for 12-15 minutes of narration. Keep the spoken narration strictly under 1800 words. Never exceed 15 minutes.
+          Write a detailed Hindi documentary script on:
 
-              Topic: {topic}
+          TOPIC: {topic}
 
-              Requirements:
-              - Natural spoken Hindi.
-              - Powerful opening hook.
-              - Detailed storytelling and explanations.
-              - Accurate facts, dates and names.
-              - Never invent sources or quotations.
-              - Mark uncertain information.
-              - Add [VISUAL: ...] directions separately.
-              - Use chapter headings.
-              - Smooth transitions and memorable ending.
-              - Every spoken paragraph must begin with:
-                सूत्रधार (VO):
-              - Visual and sound directions must be separate.
-              - Return a complete script, not an outline.
-              """
+          STRICT LENGTH RULES:
+          - Narration must be between 1500 and 1800 Hindi words.
+          - Never exceed 1800 spoken words.
+          - Target a narration duration of 12 to 15 minutes.
+          - Do not add unnecessary repetition or filler.
+          - Count only spoken narration, not visual directions.
+
+          CONTENT RULES:
+          - Natural, engaging spoken Hindi.
+          - Powerful opening hook.
+          - Detailed storytelling and explanations.
+          - Accurate facts, dates and names.
+          - Never invent sources or quotations.
+          - Mark uncertain information clearly.
+          - Include chapter headings.
+          - Add [VISUAL: ...] directions separately.
+          - Smooth transitions and memorable ending.
+          - Return a complete documentary script, not an outline.
+
+          FORMAT RULES:
+          - Every spoken paragraph must begin with:
+            सूत्रधार (VO):
+          - Keep each spoken paragraph on its own line.
+          - Visual and sound directions must be separate.
+          - Do not put headings inside spoken paragraphs.
+          - Do not write any spoken text outside the VO label.
+          """
+
+              models = [
+                  "gemini-3.5-flash-lite",
+                  "gemini-3.8-flash"
+              ]
 
               response = None
+              last_error = None
 
-              for attempt in range(3):
-                  try:
-                      print(
-                          f"Script attempt {attempt + 1}/3"
-                      )
+              for model in models:
 
-                      response = requests.post(
-                          url,
-                          headers={"x-goog-api-key": key},
-                          json={
-                              "contents": [
-                                  {
-                                      "parts": [
-                                          {"text": prompt}
-                                      ]
+                  print("Trying model:", model)
+
+                  for attempt in range(2):
+
+                      try:
+                          print(
+                              f"Attempt {attempt + 1}/2"
+                          )
+
+                          url = (
+                              "https://generativelanguage.googleapis.com/"
+                              f"v1beta/models/{model}:generateContent"
+                          )
+
+                          result = requests.post(
+                              url,
+                              headers={
+                                  "x-goog-api-key": key
+                              },
+                              json={
+                                  "contents": [{
+                                      "parts": [{
+                                          "text": prompt
+                                      }]
+                                  }],
+                                  "generationConfig": {
+                                      "temperature": 0.3,
+                                      "maxOutputTokens": 12000
                                   }
-                              ],
-                              "generationConfig": {
-                                  "temperature": 0.3,
-                                  "maxOutputTokens": 12000
-                              }
-                          },
-                          timeout=(30, 600)
-                      )
-
-                      if response.status_code == 429:
-                          raise RuntimeError(
-                              "Gemini quota exceeded: "
-                              + response.text[:500]
+                              },
+                              timeout=(30, 600)
                           )
 
-                      if response.status_code in (502, 503, 504):
-                          raise requests.exceptions.HTTPError(
-                              f"Temporary server error: "
-                              f"{response.status_code}",
-                              response=response
+                          if result.status_code == 429:
+                              raise RuntimeError(
+                                  "Quota exceeded for " + model
+                              )
+
+                          if result.status_code in (
+                              500, 502, 503, 504
+                          ):
+                              raise requests.exceptions.HTTPError(
+                                  f"Server error {result.status_code}"
+                              )
+
+                          result.raise_for_status()
+                          data = result.json()
+
+                          if not data.get("candidates"):
+                              raise RuntimeError(
+                                  "No candidate returned"
+                              )
+
+                          candidate = data["candidates"][0]
+
+                          script = "\n".join(
+                              part["text"]
+                              for part in candidate["content"]["parts"]
+                              if "text" in part
                           )
 
-                      response.raise_for_status()
+                          if len(script) < 3000:
+                              raise RuntimeError(
+                                  "Generated script is incomplete"
+                              )
+
+                          response = script
+                          print("Script generated using:", model)
+                          break
+
+                      except Exception as error:
+
+                          last_error = error
+                          print("Model error:", str(error)[:400])
+
+                          if attempt == 0:
+                              print("Waiting 20 seconds...")
+                              time.sleep(20)
+
+                          else:
+                              print("Moving to next model.")
+
+                  if response:
                       break
 
-                  except (
-                      requests.exceptions.Timeout,
-                      requests.exceptions.ConnectionError,
-                      requests.exceptions.HTTPError
-                  ) as error:
-
-                      print(
-                          "Temporary API error:",
-                          str(error)[:300]
-                      )
-
-                      if attempt == 2:
-                          raise
-
-                      wait = 20 * (attempt + 1)
-                      print(f"Waiting {wait} seconds...")
-                      time.sleep(wait)
-
-              if response is None:
-                  raise RuntimeError("No Gemini response")
-
-              data = response.json()
-
-              if not data.get("candidates"):
+              if not response:
                   raise RuntimeError(
-                      "Gemini returned no script candidate"
+                      "All script models failed. Last error: "
+                      + str(last_error)
                   )
 
-              script = "\n".join(
-                  p["text"]
-                  for p in data["candidates"][0]["content"]["parts"]
-                  if "text" in p
-              )
-
-              if len(script) < 3000:
-                  raise RuntimeError("Script is incomplete")
+              script = response
 
               with open(
                   script_path, "w", encoding="utf-8"
@@ -190,7 +219,7 @@ jobs:
 
               print("Script characters:", len(script))
 
-              # Extract narrator paragraphs
+              # Extract only narrator paragraphs
               narration_parts = []
 
               for line in script.splitlines():
@@ -213,10 +242,20 @@ jobs:
                   r"\n{3,}", "\n\n", narration
               )
 
-              if len(narration) < 3000:
+              word_count = len(narration.split())
+
+              print("Narration words:", word_count)
+
+              if word_count < 1200:
                   raise RuntimeError(
-                      "Narration extraction incomplete: "
-                      + str(len(narration))
+                      "Narration is too short: "
+                      + str(word_count) + " words"
+                  )
+
+              if word_count > 1800:
+                  raise RuntimeError(
+                      "Narration exceeds 1800 words: "
+                      + str(word_count)
                   )
 
               with open(
@@ -238,9 +277,11 @@ jobs:
               narration = f.read().strip()
 
           print("Narration characters:", len(narration))
+          print("Narration words:", len(narration.split()))
 
           # 2. Split narration into chunks
           def split_text(text, limit=1800):
+
               sentences = re.split(
                   r"(?<=[।.!?])\s+", text
               )
@@ -249,12 +290,14 @@ jobs:
               current = ""
 
               for sentence in sentences:
+
                   sentence = sentence.strip()
 
                   if not sentence:
                       continue
 
                   if len(sentence) > limit:
+
                       if current:
                           chunks.append(current)
                           current = ""
@@ -274,6 +317,7 @@ jobs:
 
                   if len(candidate) <= limit:
                       current = candidate
+
                   else:
                       if current:
                           chunks.append(current)
@@ -292,7 +336,7 @@ jobs:
 
           print("Total voiceover chunks:", len(chunks))
 
-          # 3. Configure voice
+          # 3. Configure Riko voice
           client = genai.Client(
               api_key=key,
               http_options=types.HttpOptions(
@@ -350,8 +394,6 @@ jobs:
               audio_data = bytearray()
               mime_type = ""
 
-              # No automatic TTS retries:
-              # avoid wasting daily quota.
               for item in client.models.generate_content_stream(
                   model="gemini-3.8-flash-tts",
                   contents=contents,
@@ -362,10 +404,12 @@ jobs:
                       continue
 
                   for part in item.parts:
+
                       if (
                           part.inline_data
                           and part.inline_data.data
                       ):
+
                           audio_data.extend(
                               part.inline_data.data
                           )
@@ -437,7 +481,6 @@ jobs:
                   )
 
               print(f"Saved chunk {index}")
-
               time.sleep(2)
 
           # 5. Verify and merge chunks
