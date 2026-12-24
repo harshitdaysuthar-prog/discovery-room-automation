@@ -72,9 +72,10 @@ jobs:
           script_path = "output/documentary-script.md"
           narration_path = "output/narration-only.txt"
 
-          # 1. Generate script only if it is not already saved
+          # 1. Generate script if not already saved
           if not os.path.exists(narration_path):
-              print("Generating new documentary script...")
+
+              print("Generating documentary script...")
 
               url = (
                   "https://generativelanguage.googleapis.com/"
@@ -95,27 +96,83 @@ jobs:
               - Mark uncertain information.
               - Add [VISUAL: ...] directions separately.
               - Use chapter headings.
+              - Smooth transitions and memorable ending.
               - Every spoken paragraph must begin with:
                 सूत्रधार (VO):
               - Visual and sound directions must be separate.
               - Return a complete script, not an outline.
               """
 
-              response = requests.post(
-                  url,
-                  headers={"x-goog-api-key": key},
-                  json={
-                      "contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {
-                          "temperature": 0.3,
-                          "maxOutputTokens": 12000
-                      }
-                  },
-                  timeout=300
-              )
+              response = None
 
-              response.raise_for_status()
+              for attempt in range(3):
+                  try:
+                      print(
+                          f"Script attempt {attempt + 1}/3"
+                      )
+
+                      response = requests.post(
+                          url,
+                          headers={"x-goog-api-key": key},
+                          json={
+                              "contents": [
+                                  {
+                                      "parts": [
+                                          {"text": prompt}
+                                      ]
+                                  }
+                              ],
+                              "generationConfig": {
+                                  "temperature": 0.3,
+                                  "maxOutputTokens": 12000
+                              }
+                          },
+                          timeout=(30, 600)
+                      )
+
+                      if response.status_code == 429:
+                          raise RuntimeError(
+                              "Gemini quota exceeded: "
+                              + response.text[:500]
+                          )
+
+                      if response.status_code in (502, 503, 504):
+                          raise requests.exceptions.HTTPError(
+                              f"Temporary server error: "
+                              f"{response.status_code}",
+                              response=response
+                          )
+
+                      response.raise_for_status()
+                      break
+
+                  except (
+                      requests.exceptions.Timeout,
+                      requests.exceptions.ConnectionError,
+                      requests.exceptions.HTTPError
+                  ) as error:
+
+                      print(
+                          "Temporary API error:",
+                          str(error)[:300]
+                      )
+
+                      if attempt == 2:
+                          raise
+
+                      wait = 20 * (attempt + 1)
+                      print(f"Waiting {wait} seconds...")
+                      time.sleep(wait)
+
+              if response is None:
+                  raise RuntimeError("No Gemini response")
+
               data = response.json()
+
+              if not data.get("candidates"):
+                  raise RuntimeError(
+                      "Gemini returned no script candidate"
+                  )
 
               script = "\n".join(
                   p["text"]
@@ -126,9 +183,14 @@ jobs:
               if len(script) < 3000:
                   raise RuntimeError("Script is incomplete")
 
-              with open(script_path, "w", encoding="utf-8") as f:
+              with open(
+                  script_path, "w", encoding="utf-8"
+              ) as f:
                   f.write(script)
 
+              print("Script characters:", len(script))
+
+              # Extract narrator paragraphs
               narration_parts = []
 
               for line in script.splitlines():
@@ -142,10 +204,14 @@ jobs:
 
                   if match:
                       spoken = match.group(1).strip()
+
                       if spoken:
                           narration_parts.append(spoken)
 
               narration = "\n".join(narration_parts).strip()
+              narration = re.sub(
+                  r"\n{3,}", "\n\n", narration
+              )
 
               if len(narration) < 3000:
                   raise RuntimeError(
@@ -153,25 +219,38 @@ jobs:
                       + str(len(narration))
                   )
 
-              with open(narration_path, "w", encoding="utf-8") as f:
+              with open(
+                  narration_path, "w", encoding="utf-8"
+              ) as f:
                   f.write(narration)
 
-          else:
-              print("Using saved narration. Script generation skipped.")
+              print("Narration saved.")
 
-          with open(narration_path, encoding="utf-8") as f:
+          else:
+              print(
+                  "Existing narration found. "
+                  "Skipping script generation."
+              )
+
+          with open(
+              narration_path, encoding="utf-8"
+          ) as f:
               narration = f.read().strip()
 
           print("Narration characters:", len(narration))
 
-          # 2. Split narration into stable chunks
+          # 2. Split narration into chunks
           def split_text(text, limit=1800):
-              sentences = re.split(r'(?<=[।.!?])\s+', text)
+              sentences = re.split(
+                  r"(?<=[।.!?])\s+", text
+              )
+
               chunks = []
               current = ""
 
               for sentence in sentences:
                   sentence = sentence.strip()
+
                   if not sentence:
                       continue
 
@@ -180,17 +259,25 @@ jobs:
                           chunks.append(current)
                           current = ""
 
-                      for i in range(0, len(sentence), limit):
-                          chunks.append(sentence[i:i + limit])
+                      for i in range(
+                          0, len(sentence), limit
+                      ):
+                          chunks.append(
+                              sentence[i:i + limit]
+                          )
+
                       continue
 
-                  candidate = (current + " " + sentence).strip()
+                  candidate = (
+                      current + " " + sentence
+                  ).strip()
 
                   if len(candidate) <= limit:
                       current = candidate
                   else:
                       if current:
                           chunks.append(current)
+
                       current = sentence
 
               if current:
@@ -199,12 +286,18 @@ jobs:
               return chunks
 
           chunks = split_text(narration)
-          print("Total chunks:", len(chunks))
 
-          # 3. Configure TTS
+          if not chunks:
+              raise RuntimeError("No chunks created")
+
+          print("Total voiceover chunks:", len(chunks))
+
+          # 3. Configure voice
           client = genai.Client(
               api_key=key,
-              http_options=types.HttpOptions(api_version="v1beta")
+              http_options=types.HttpOptions(
+                  api_version="v1beta"
+              )
           )
 
           config = types.GenerateContentConfig(
@@ -212,48 +305,74 @@ jobs:
               response_modalities=["AUDIO"],
               speech_config=types.SpeechConfig(
                   voice_config=types.VoiceConfig(
-                      prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                          voice_name="Riko"
+                      prebuilt_voice_config=(
+                          types.PrebuiltVoiceConfig(
+                              voice_name="Riko"
+                          )
                       )
                   )
               )
           )
 
           # 4. Generate only missing chunks
-          for index, chunk_text in enumerate(chunks, start=1):
+          for index, chunk_text in enumerate(
+              chunks, start=1
+          ):
+
               chunk_path = (
-                  f"output/voice_chunks/chunk_{index:03d}.wav"
+                  f"output/voice_chunks/"
+                  f"chunk_{index:03d}.wav"
               )
 
               if os.path.exists(chunk_path):
-                  print(f"Skipping completed chunk {index}/{len(chunks)}")
+                  print(
+                      f"Skipping completed chunk "
+                      f"{index}/{len(chunks)}"
+                  )
                   continue
 
-              print(f"Generating chunk {index}/{len(chunks)}")
+              print(
+                  f"Generating voice chunk "
+                  f"{index}/{len(chunks)}"
+              )
 
               contents = [
                   types.Content(
                       role="user",
-                      parts=[types.Part.from_text(text=chunk_text)]
+                      parts=[
+                          types.Part.from_text(
+                              text=chunk_text
+                          )
+                      ]
                   )
               ]
 
               audio_data = bytearray()
               mime_type = ""
 
+              # No automatic TTS retries:
+              # avoid wasting daily quota.
               for item in client.models.generate_content_stream(
                   model="gemini-3.8-flash-tts",
                   contents=contents,
                   config=config
               ):
+
                   if not item.parts:
                       continue
 
                   for part in item.parts:
-                      if part.inline_data and part.inline_data.data:
-                          audio_data.extend(part.inline_data.data)
+                      if (
+                          part.inline_data
+                          and part.inline_data.data
+                      ):
+                          audio_data.extend(
+                              part.inline_data.data
+                          )
+
                           mime_type = (
-                              part.inline_data.mime_type or mime_type
+                              part.inline_data.mime_type
+                              or mime_type
                           )
 
               if not audio_data:
@@ -261,25 +380,45 @@ jobs:
                       f"No audio received for chunk {index}"
                   )
 
-              # Save each chunk separately immediately
+              # Save PCM as WAV
               if mime_type.lower().startswith("audio/l"):
-                  rate_match = re.search(r"rate=(\d+)", mime_type)
-                  channel_match = re.search(r"channels=(\d+)", mime_type)
 
-                  rate = int(rate_match.group(1)) if rate_match else 24000
+                  rate_match = re.search(
+                      r"rate=(\d+)", mime_type
+                  )
+
+                  channel_match = re.search(
+                      r"channels=(\d+)", mime_type
+                  )
+
+                  bits_match = re.search(
+                      r"audio/l(\d+)", mime_type, re.I
+                  )
+
+                  rate = (
+                      int(rate_match.group(1))
+                      if rate_match else 24000
+                  )
+
                   channels = (
                       int(channel_match.group(1))
                       if channel_match else 1
                   )
 
-                  bits_match = re.search(r"audio/l(\d+)", mime_type, re.I)
-                  bits = int(bits_match.group(1)) if bits_match else 16
+                  bits = (
+                      int(bits_match.group(1))
+                      if bits_match else 16
+                  )
 
                   if bits != 16:
-                      raise RuntimeError("Unsupported audio bit depth")
+                      raise RuntimeError(
+                          "Unsupported audio bit depth"
+                      )
 
-                  if len(audio_data) % (2 * channels) != 0:
-                      raise RuntimeError("Invalid PCM audio length")
+                  if len(audio_data) % (2 * channels):
+                      raise RuntimeError(
+                          "Invalid PCM audio length"
+                      )
 
                   with wave.open(chunk_path, "wb") as wav:
                       wav.setnchannels(channels)
@@ -288,46 +427,68 @@ jobs:
                       wav.writeframes(bytes(audio_data))
 
               elif mime_type.lower().startswith("audio/wav"):
+
                   with open(chunk_path, "wb") as f:
                       f.write(audio_data)
+
               else:
                   raise RuntimeError(
                       "Unexpected audio format: " + mime_type
                   )
 
               print(f"Saved chunk {index}")
+
               time.sleep(2)
 
-          # 5. Merge all saved chunks
-          final_path = "output/documentary-voice.wav"
+          # 5. Verify and merge chunks
           audio_files = [
               f"output/voice_chunks/chunk_{i:03d}.wav"
               for i in range(1, len(chunks) + 1)
           ]
 
-          if not all(os.path.exists(p) for p in audio_files):
-              raise RuntimeError("Some voice chunks are still missing")
+          missing = [
+              p for p in audio_files
+              if not os.path.exists(p)
+          ]
+
+          if missing:
+              raise RuntimeError(
+                  "Some voice chunks are missing: "
+                  + str(missing)
+              )
+
+          final_path = "output/documentary-voice.wav"
 
           with wave.open(audio_files[0], "rb") as first:
               params = first.getparams()
 
           with wave.open(final_path, "wb") as final:
+
               final.setnchannels(params.nchannels)
               final.setsampwidth(params.sampwidth)
               final.setframerate(params.framerate)
 
               for path in audio_files:
+
                   with wave.open(path, "rb") as part:
+
                       if (
-                          part.getframerate() != params.framerate
-                          or part.getnchannels() != params.nchannels
-                          or part.getsampwidth() != params.sampwidth
+                          part.getframerate()
+                          != params.framerate
+                          or part.getnchannels()
+                          != params.nchannels
+                          or part.getsampwidth()
+                          != params.sampwidth
                       ):
                           raise RuntimeError(
                               "Audio format differs between chunks"
                           )
 
-                      final.writeframes(part.readframes(part.getnframes()))
+                      final.writeframes(
+                          part.readframes(
+                              part.getnframes()
+                          )
+                      )
 
           print("FULL VOICEOVER GENERATED SUCCESSFULLY")
           print("Total chunks:", len(chunks))
