@@ -553,7 +553,35 @@ jobs:
           print("Total chunks:", len(chunks))
           print("Final audio:", final_path)
           PY
-      
+      - name: Generate Visual Plan
+        run: |
+          python - <<'PY'
+          import re
+
+          script_path = "output/documentary-script.md"
+          output_path = "output/visual-plan.txt"
+
+          with open(script_path, encoding="utf-8") as f:
+              script = f.read()
+
+          visuals = re.findall(
+              r"\[VISUAL:\s*(.*?)\]",
+              script,
+              re.IGNORECASE
+          )
+
+          with open(output_path, "w", encoding="utf-8") as f:
+              f.write("THE DISCOVERY ROOM - VISUAL PLAN\n\n")
+
+              for i, visual in enumerate(visuals, 1):
+                  f.write(f"SCENE {i:03d}\n")
+                  f.write(visual.strip() + "\n\n")
+
+          print("Visual scenes created:", len(visuals))
+
+          if not visuals:
+              raise RuntimeError("No visual directions found")
+          PY
       - name: Collect Documentary Visual Assets
         timeout-minutes: 8
         env:
@@ -961,37 +989,6 @@ jobs:
           print("Generated graphics:", total_graphics, flush=True)
           print("Credits and manifest saved.", flush=True)
           PY
-          
-      - name: Generate Visual Plan
-        run: |
-          python - <<'PY'
-          import re
-
-          script_path = "output/documentary-script.md"
-          output_path = "output/visual-plan.txt"
-
-          with open(script_path, encoding="utf-8") as f:
-              script = f.read()
-
-          visuals = re.findall(
-              r"\[VISUAL:\s*(.*?)\]",
-              script,
-              re.IGNORECASE
-          )
-
-          with open(output_path, "w", encoding="utf-8") as f:
-              f.write("THE DISCOVERY ROOM - VISUAL PLAN\n\n")
-
-              for i, visual in enumerate(visuals, 1):
-                  f.write(f"SCENE {i:03d}\n")
-                  f.write(visual.strip() + "\n\n")
-
-          print("Visual scenes created:", len(visuals))
-
-          if not visuals:
-              raise RuntimeError("No visual directions found")
-          PY
-        
       - name: Upload Documentary Files
         if: always()
         uses: actions/upload-artifact@v4
