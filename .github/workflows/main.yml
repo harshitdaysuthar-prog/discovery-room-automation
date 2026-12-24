@@ -553,6 +553,330 @@ jobs:
           print("Total chunks:", len(chunks))
           print("Final audio:", final_path)
           PY
+      - name: Collect Documentary Visual Assets
+        env:
+          TOPIC: ${{ inputs.topic }}
+        run: |
+          python - <<'PY'
+          import os, re, json, time, html
+          import requests
+          from urllib.parse import quote
+
+          PLAN = "output/visual-plan.txt"
+          OUT = "output/visual-assets"
+          TOPIC = os.environ.get("TOPIC", "")
+          os.makedirs(OUT, exist_ok=True)
+
+          session = requests.Session()
+          session.headers.update({
+              "User-Agent": "DiscoveryRoomAutomation/1.0"
+          })
+
+          STOP = set("""
+          the a an and or of in on at to for with from by is are was
+          were this that scene show showing image visual cinematic
+          shot footage camera background dramatic realistic wide close
+          up fast paced montage transition effect sound music drone
+          fade black absolute low high deep slow zoom into view style
+          documentary title screen text overlay
+          """.split())
+
+          def clean_words(text):
+              words = re.findall(r"[A-Za-z][A-Za-z0-9-]*", text.lower())
+              result = []
+              for word in words:
+                  word = word.strip("-")
+                  if len(word) > 2 and word not in STOP:
+                      if word not in result:
+                          result.append(word)
+              return result
+
+          def scene_query(scene):
+              words = clean_words(scene)
+              return " ".join(words[:6])
+
+          def safe_name(text):
+              value = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower())
+              return value.strip("-")[:45] or "visual"
+
+          def write_svg(path, title, subtitle, map_mode=False):
+              title = html.escape(title[:90])
+              subtitle = html.escape(subtitle[:120])
+
+              if map_mode:
+                  svg = f"""
+          <svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080">
+          <rect width="1920" height="1080" fill="#071321"/>
+          <circle cx="960" cy="540" r="390" fill="#102b40"/>
+          <path d="M200 780 Q500 500 780 690 T1500 400"
+                fill="none" stroke="#31546b" stroke-width="4"/>
+          <path d="M250 250 Q700 100 1150 250 T1750 350"
+                fill="none" stroke="#31546b" stroke-width="3"/>
+          <path d="M520 650 L960 350 L1390 680 Z"
+                fill="#c5a66a" fill-opacity=".08"
+                stroke="#c5a66a" stroke-width="5"/>
+          <g fill="#e8edf2" font-family="Arial" font-size="38">
+          <text x="960" y="170" text-anchor="middle">{title}</text>
+          <text x="520" y="710" text-anchor="middle">MIAMI</text>
+          <text x="960" y="310" text-anchor="middle">BERMUDA</text>
+          <text x="1390" y="740" text-anchor="middle">SAN JUAN</text>
+          </g>
+          <text x="960" y="960" text-anchor="middle"
+                fill="#c5a66a" font-family="Arial" font-size="25">
+          SCHEMATIC ROUTE MAP • NOT TO SCALE
+          </text>
+          </svg>
+          """
+              else:
+                  svg = f"""
+          <svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080">
+          <defs>
+            <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#050b14"/>
+              <stop offset="1" stop-color="#14283b"/>
+            </linearGradient>
+          </defs>
+          <rect width="1920" height="1080" fill="url(#bg)"/>
+          <circle cx="1500" cy="250" r="330"
+                  fill="#c5a66a" opacity=".06"/>
+          <path d="M180 780 H1740" stroke="#c5a66a"
+                stroke-width="3" opacity=".7"/>
+          <text x="180" y="400" fill="#c5a66a"
+                font-family="Arial" font-size="34"
+                letter-spacing="12">THE DISCOVERY ROOM</text>
+          <text x="180" y="540" fill="#f1f3f5"
+                font-family="Arial" font-size="76"
+                font-weight="bold">{title}</text>
+          <text x="180" y="640" fill="#aab7c4"
+                font-family="Arial" font-size="32">{subtitle}</text>
+          </svg>
+          """
+
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(svg)
+
+          def get_images(query):
+              if len(query.split()) < 2:
+                  return []
+
+              url = "https://api.openverse.org/v1/images/"
+              params = {
+                  "q": query,
+                  "license_type": "commercial",
+                  "page_size": 20,
+                  "mature": "false",
+                  "extension": "jpg,png"
+              }
+
+              for attempt in range(4):
+                  try:
+                      response = session.get(
+                          url, params=params, timeout=45
+                      )
+                      if response.status_code == 429:
+                          wait = min(30 * (attempt + 1), 120)
+                          print("Openverse rate limit. Waiting", wait)
+                          time.sleep(wait)
+                          continue
+                      response.raise_for_status()
+                      return response.json().get("results", [])
+                  except Exception as error:
+                      print("Image search attempt failed:", error)
+                      time.sleep(5 * (attempt + 1))
+
+              return []
+
+          def download_images(results, query, scene_no):
+              query_words = set(clean_words(query))
+              candidates = []
+
+              for item in results:
+                  license_code = item.get("license", "").lower()
+                  if license_code not in ("cc0", "pdm", "by", "by-sa"):
+                      continue
+
+                  title = item.get("title", "")
+                  tags = " ".join(
+                      tag.get("name", "")
+                      for tag in item.get("tags", [])
+                  )
+                  searchable = set(clean_words(title + " " + tags))
+                  score = len(query_words.intersection(searchable))
+
+                  if score < 2:
+                      continue
+
+                  if not item.get("url"):
+                      continue
+
+                  candidates.append((score, item))
+
+              candidates.sort(key=lambda x: x[0], reverse=True)
+
+              saved = []
+              used = set()
+
+              for score, item in candidates:
+                  if len(saved) >= 2:
+                      break
+
+                  media_url = item["url"]
+                  if media_url in used:
+                      continue
+                  used.add(media_url)
+
+                  try:
+                      response = session.get(
+                          media_url, timeout=60, stream=True
+                      )
+                      response.raise_for_status()
+
+                      content = response.content
+                      if len(content) < 10000 or len(content) > 15 * 1024 * 1024:
+                          continue
+
+                      content_type = response.headers.get(
+                          "Content-Type", ""
+                      ).lower()
+
+                      if "png" in content_type:
+                          ext = ".png"
+                      elif "jpeg" in content_type or "jpg" in content_type:
+                          ext = ".jpg"
+                      else:
+                          continue
+
+                      filename = (
+                          f"scene-{scene_no:03d}-{len(saved)+1}{ext}"
+                      )
+                      path = os.path.join(OUT, filename)
+
+                      with open(path, "wb") as f:
+                          f.write(content)
+
+                      saved.append({
+                          "file": filename,
+                          "title": item.get("title", ""),
+                          "creator": item.get("creator", ""),
+                          "license": item.get("license", ""),
+                          "license_url": item.get("license_url", ""),
+                          "source_page": item.get("foreign_landing_url", ""),
+                          "attribution": item.get("attribution", "")
+                      })
+
+                      print("Downloaded:", filename)
+
+                  except Exception as error:
+                      print("Download skipped:", str(error)[:200])
+
+              return saved
+
+          with open(PLAN, encoding="utf-8") as f:
+              content = f.read()
+
+          scenes = re.findall(
+              r"SCENE\s+\d+\s*\n(.*?)(?=\nSCENE\s+\d+|\Z)",
+              content, re.S | re.I
+          )
+
+          if not scenes:
+              raise RuntimeError("No scenes found in visual plan")
+
+          credits = []
+          manifest = []
+          total_images = 0
+          total_graphics = 0
+
+          for index, scene in enumerate(scenes, 1):
+              scene = scene.strip()
+              query = scene_query(scene)
+
+              print(f"\nScene {index}/{len(scenes)}")
+              print("Search query:", query or "No suitable search terms")
+
+              assets = download_images(
+                  get_images(query), query, index
+              )
+
+              for asset in assets:
+                  total_images += 1
+
+              lower = (scene + " " + TOPIC).lower()
+
+              is_bermuda = (
+                  "bermuda" in lower
+                  and any(x in lower for x in (
+                      "map", "route", "triangle", "miami",
+                      "san juan", "location", "satellite"
+                  ))
+              )
+
+              if is_bermuda:
+                  filename = f"scene-{index:03d}-map.svg"
+                  write_svg(
+                      os.path.join(OUT, filename),
+                      "BERMUDA TRIANGLE",
+                      "Miami • Bermuda • San Juan",
+                      map_mode=True
+                  )
+                  assets.append({"file": filename, "type": "schematic map"})
+                  total_graphics += 1
+
+              is_effect = (
+                  not query
+                  or any(x in lower for x in (
+                      "title card", "fade to black",
+                      "absolute black", "transition",
+                      "sound effect", "opening title"
+                  ))
+              )
+
+              if not assets or is_effect:
+                  filename = f"scene-{index:03d}-graphic.svg"
+                  write_svg(
+                      os.path.join(OUT, filename),
+                      f"SCENE {index:03d}",
+                      query or "THE DISCOVERY ROOM"
+                  )
+                  assets.append({"file": filename, "type": "generated graphic"})
+                  total_graphics += 1
+
+              manifest.append({
+                  "scene": index,
+                  "original_direction": scene,
+                  "search_query": query,
+                  "assets": assets
+              })
+
+              credits.append(
+                  f"SCENE {index:03d}\n"
+                  f"Direction: {scene}\n"
+                  f"Search: {query}\n"
+                  + "\n".join(
+                      f"File: {a.get('file')}\n"
+                      f"Title: {a.get('title', '')}\n"
+                      f"Creator: {a.get('creator', '')}\n"
+                      f"License: {a.get('license', a.get('type', ''))}\n"
+                      f"License URL: {a.get('license_url', '')}\n"
+                      f"Source: {a.get('source_page', '')}\n"
+                      for a in assets
+                  )
+              )
+
+              time.sleep(2)
+
+          with open(os.path.join(OUT, "credits.txt"), "w", encoding="utf-8") as f:
+              f.write("\n\n".join(credits))
+
+          with open(os.path.join(OUT, "visual-manifest.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+          print("\nVISUAL COLLECTION COMPLETE")
+          print("Scenes:", len(scenes))
+          print("Images downloaded:", total_images)
+          print("Generated graphics/maps:", total_graphics)
+          print("Credits and manifest saved.")
+          PY
       - name: Generate Visual Plan
         run: |
           python - <<'PY'
@@ -582,218 +906,7 @@ jobs:
           if not visuals:
               raise RuntimeError("No visual directions found")
           PY
-          
-      - name: Collect Wikimedia Visual Assets
-        run: |
-          python - <<'PY'
-          import os
-          import re
-          import json
-          import time
-          import html
-          import urllib.parse
-          import urllib.request
-          import urllib.error
-
-          PLAN = "output/visual-plan.txt"
-          SCRIPT = "output/documentary-script.md"
-          OUT = "output/visual-assets"
-          API = "https://commons.wikimedia.org/w/api.php"
-
-          os.makedirs(OUT, exist_ok=True)
-
-          HEADERS = {
-              "User-Agent": "DiscoveryRoomAutomation/1.0 (https://github.com/harshitdaysuthar-prog/discovery-room-automation)"
-          }
-
-          def request(url, attempts=5):
-              for attempt in range(attempts):
-                  try:
-                      req = urllib.request.Request(url, headers=HEADERS)
-                      with urllib.request.urlopen(req, timeout=45) as response:
-                          return response.read()
-                  except urllib.error.HTTPError as e:
-                      if e.code not in (429, 503):
-                          raise
-                      wait = e.headers.get("Retry-After")
-                      try:
-                          delay = int(wait) if wait else 15 * (2 ** attempt)
-                      except ValueError:
-                          delay = 30
-                      delay = min(max(delay, 10), 300)
-                      print(f"Rate limited. Waiting {delay} seconds.")
-                      time.sleep(delay)
-                  except Exception:
-                      if attempt == attempts - 1:
-                          raise
-                      time.sleep(10 * (attempt + 1))
-              raise RuntimeError("Request retries exhausted")
-
-          def get_json(url):
-              return json.loads(request(url).decode("utf-8"))
-
-          if os.path.exists(PLAN):
-              with open(PLAN, encoding="utf-8") as f:
-                  content = f.read()
-              scenes = re.findall(
-                  r"SCENE\s+\d+\s*\n(.*?)(?=\nSCENE\s+\d+|\Z)",
-                  content, re.S | re.I
-              )
-          else:
-              with open(SCRIPT, encoding="utf-8") as f:
-                  content = f.read()
-              scenes = re.findall(
-                  r"\[VISUAL:\s*(.*?)\]",
-                  content, re.I | re.S
-              )
-
-          if not scenes:
-              raise RuntimeError("No visual scenes found")
-
-          stopwords = set("""
-          the a an and or of in on at to for with from by is are was were
-          this that scene show showing image visual cinematic documentary
-          shot footage camera background dramatic realistic wide close up
-          """.split())
-
-          def make_query(scene):
-              text = re.sub(r"\[.*?\]", " ", scene)
-              words = re.findall(r"[A-Za-z0-9]+", text.lower())
-              words = [w for w in words if w not in stopwords and len(w) > 2]
-              return " ".join(words[:8]) or "historical photograph"
-
-          def meta_value(meta, key):
-              value = meta.get(key, {}).get("value", "")
-              return html.unescape(re.sub(r"<[^>]*>", "", value)).strip()
-
-          def permitted_license(name):
-              n = name.lower().strip()
-              return (
-                  n == "cc0"
-                  or "public domain" in n
-                  or bool(re.match(r"cc by(?:-sa)?(?:\s|$)", n))
-              )
-
-          credits = []
-          total = 0
-          failures = 0
-
-          for index, scene in enumerate(scenes, 1):
-              query = make_query(scene)
-              print(f"Scene {index}/{len(scenes)}: {query}")
-
-              params = {
-                  "action": "query",
-                  "generator": "search",
-                  "gsrsearch": query,
-                  "gsrnamespace": "6",
-                  "gsrlimit": "6",
-                  "prop": "imageinfo",
-                  "iiprop": "url|mime|size|extmetadata",
-                  "iiurlwidth": "1280",
-                  "maxlag": "5",
-                  "format": "json"
-              }
-
-              url = API + "?" + urllib.parse.urlencode(params)
-              scene_entries = []
-              scene_downloads = 0
-
-              try:
-                  data = get_json(url)
-                  pages = data.get("query", {}).get("pages", {})
-
-                  for page in pages.values():
-                      if scene_downloads >= 2:
-                          break
-
-                      infos = page.get("imageinfo", [])
-                      if not infos:
-                          continue
-
-                      info = infos[0]
-                      mime = info.get("mime", "")
-                      if not mime.startswith("image/"):
-                          continue
-
-                      if info.get("size", 0) > 15 * 1024 * 1024:
-                          continue
-
-                      meta = info.get("extmetadata", {})
-                      license_name = meta_value(meta, "LicenseShortName")
-                      license_url = meta_value(meta, "LicenseUrl")
-
-                      if not permitted_license(license_name):
-                          continue
-
-                      artist = meta_value(meta, "Artist")
-                      credit = meta_value(meta, "Credit")
-                      page_url = info.get("descriptionurl", "")
-                      media_url = info.get("thumburl") or info.get("url")
-
-                      if not media_url:
-                          continue
-
-                      try:
-                          file_data = request(media_url)
-                          if len(file_data) > 15 * 1024 * 1024:
-                              continue
-
-                          ext = ".jpg"
-                          if "png" in mime:
-                              ext = ".png"
-                          elif "webp" in mime:
-                              ext = ".webp"
-                          elif "gif" in mime:
-                              ext = ".gif"
-
-                          filename = f"scene-{index:03d}-{scene_downloads+1}{ext}"
-                          with open(os.path.join(OUT, filename), "wb") as f:
-                              f.write(file_data)
-
-                          scene_downloads += 1
-                          total += 1
-
-                          scene_entries.append(
-                              f"Downloaded: {filename}\n"
-                              f"Title: {page.get('title')}\n"
-                              f"Creator: {artist}\n"
-                              f"Credit: {credit}\n"
-                              f"License: {license_name}\n"
-                              f"License URL: {license_url}\n"
-                              f"File page: {page_url}\n"
-                          )
-
-                          time.sleep(3)
-
-                      except Exception as e:
-                          print("Download issue:", str(e))
-
-                  if not scene_entries:
-                      scene_entries.append("No suitable licensed image found.\n")
-
-              except Exception as e:
-                  failures += 1
-                  scene_entries.append(f"Search failed: {e}\n")
-
-              credits.append(
-                  f"SCENE {index}\nSearch: {query}\n"
-                  + "\n".join(scene_entries)
-              )
-
-              with open(os.path.join(OUT, "credits.txt"), "w", encoding="utf-8") as f:
-                  f.write("\n\n".join(credits))
-
-              time.sleep(8)
-
-          print("Total scenes:", len(scenes))
-          print("Images downloaded:", total)
-          print("Scene search failures:", failures)
-          print("Visual collection finished.")
-
-          if total == 0:
-              raise RuntimeError("No images downloaded. Check rate limits and search results.")
-          PY
+        
       - name: Upload Documentary Files
         if: always()
         uses: actions/upload-artifact@v4
