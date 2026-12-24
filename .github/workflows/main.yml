@@ -83,7 +83,7 @@ jobs:
               )
 
               prompt = f"""
-              Write a detailed 15-20 minute Hindi documentary script.
+              Write a detailed Hindi documentary script for 12-15 minutes of narration. Keep the spoken narration strictly under 1800 words. Never exceed 15 minutes.
 
               Topic: {topic}
 
