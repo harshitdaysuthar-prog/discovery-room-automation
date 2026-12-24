@@ -219,14 +219,29 @@ jobs:
 
               print("Script characters:", len(script))
 
-              # Extract only narrator paragraphs
+                            # Extract only narrator paragraphs
+              import unicodedata
+
               narration_parts = []
 
               for line in script.splitlines():
+
+                  # Normalize Hindi text and remove invisible characters
+                  line = unicodedata.normalize("NFKC", line)
+
+                  line = "".join(
+                      ch for ch in line
+                      if unicodedata.category(ch) != "Cf"
+                  )
+
                   line = line.strip()
 
-                  match = re.match(
-                      r"^\**\s*सूत्रधार\s*\(VO\)\s*:\s*(.*)",
+                  # Remove Markdown formatting
+                  line = re.sub(r"^[\s*#>-]+", "", line)
+
+                  # Match normal and slightly varied VO labels
+                  match = re.search(
+                      r"सूत्रधार\s*न?\s*\(\s*VO\s*\)\s*[:：]\s*(.*)",
                       line,
                       re.I
                   )
@@ -238,6 +253,7 @@ jobs:
                           narration_parts.append(spoken)
 
               narration = "\n".join(narration_parts).strip()
+
               narration = re.sub(
                   r"\n{3,}", "\n\n", narration
               )
