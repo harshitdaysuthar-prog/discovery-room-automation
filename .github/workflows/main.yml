@@ -583,153 +583,299 @@ jobs:
               raise RuntimeError("No visual directions found")
           PY
       
-      - name: Generate AI Documentary Images
+      - name: Generate Hybrid Documentary Images
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          pip install requests pillow
           python - <<'PY'
-          import os
-          import re
-          import json
-          import base64
-          import time
-          import requests
+          import os, re, json, base64, hashlib, requests
+          from io import BytesIO
+          from PIL import Image, ImageOps
 
-          PLAN = "output/visual-plan.txt"
           OUT = "output/visual-assets"
-          MODEL = "@cf/black-forest-labs/flux-1-schnell"
-
-          token = os.environ["CLOUDFLARE_API_TOKEN"]
-          account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
-
           os.makedirs(OUT, exist_ok=True)
 
-          with open(PLAN, encoding="utf-8") as f:
-              content = f.read()
+          # Remove only old visual assets. Script and voice cache remain untouched.
+          for f in os.listdir(OUT):
+              p = os.path.join(OUT, f)
+              if os.path.isfile(p):
+                  os.remove(p)
 
-          scenes = re.findall(
-              r"SCENE\s+\d+\s*\n(.*?)(?=\nSCENE\s+\d+|\Z)",
-              content, re.S | re.I
-          )
+          PLAN = "output/visual-plan.txt"
+          if not os.path.exists(PLAN):
+              raise RuntimeError("visual-plan.txt not found")
 
-          if not scenes:
-              raise RuntimeError("No visual scenes found")
+          text = open(PLAN, encoding="utf-8").read()
+          scenes = re.split(r'(?=SCENE\s+\d+)', text)
+          scenes = [s.strip() for s in scenes if re.match(r'SCENE\s+\d+', s.strip())]
 
-          endpoint = (
-              f"https://api.cloudflare.com/client/v4/accounts/"
-              f"{account}/ai/run/{MODEL}"
-          )
+          session = requests.Session()
+          session.headers.update({
+              "User-Agent": "DiscoveryRoomDocumentary/1.0 (educational project)"
+          })
 
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Content-Type": "application/json"
-          }
-
+          used_hashes = set()
           manifest = []
-          generated = 0
-          stopped = False
+          credits = []
+
+          STOP = set("""
+          the a an and or of to in on at for with from into over under
+          this that these those is are was were be been being by as it its
+          image photo picture scene documentary cinematic realistic
+          """.split())
+
+          def words(s):
+              return set(re.findall(r'[a-z0-9]{3,}', s.lower())) - STOP
+
+          def relevance(query, title, description=""):
+              q = words(query)
+              t = words(title + " " + description)
+              if not q or not t:
+                  return 0
+              return len(q & t) / max(1, len(q))
+
+          def save_image(raw, filename):
+              im = Image.open(BytesIO(raw)).convert("RGB")
+              im = ImageOps.fit(
+                  im, (1280, 720),
+                  method=Image.Resampling.LANCZOS,
+                  centering=(0.5, 0.5)
+              )
+              digest = hashlib.sha256(im.tobytes()).hexdigest()
+              if digest in used_hashes:
+                  return False
+              used_hashes.add(digest)
+              im.save(filename, "JPEG", quality=92, optimize=True)
+              return True
+
+          def commons_image(query):
+              try:
+                  r = session.get(
+                      "https://commons.wikimedia.org/w/api.php",
+                      params={
+                          "action": "query",
+                          "format": "json",
+                          "generator": "search",
+                          "gsrsearch": query,
+                          "gsrnamespace": 6,
+                          "gsrlimit": 12,
+                          "prop": "imageinfo",
+                          "iiprop": "url|extmetadata",
+                          "iiurlwidth": 1800
+                      }, timeout=25
+                  )
+                  pages = r.json().get("query", {}).get("pages", {})
+                  candidates = []
+                  for page in pages.values():
+                      info = (page.get("imageinfo") or [{}])[0]
+                      url = info.get("thumburl") or info.get("url", "")
+                      title = page.get("title", "")
+                      if not url.lower().split("?")[0].endswith(
+                          (".jpg", ".jpeg", ".png", ".webp")
+                      ):
+                          continue
+                      meta = info.get("extmetadata", {})
+                      description = meta.get("ImageDescription", {}).get("value", "")
+                      description = re.sub("<[^>]+>", " ", description)
+                      score = relevance(query, title, description)
+                      candidates.append((score, url, title, meta, page))
+                  candidates.sort(reverse=True, key=lambda x: x[0])
+
+                  for score, url, title, meta, page in candidates:
+                      if score < 0.30:
+                          continue
+                      data = session.get(url, timeout=35).content
+                      if len(data) < 12000:
+                          continue
+                      author = meta.get("Artist", {}).get("value", "Unknown")
+                      author = re.sub("<[^>]+>", " ", author)
+                      license_name = meta.get("LicenseShortName", {}).get("value", "Unknown")
+                      license_url = meta.get("LicenseUrl", {}).get("value", "")
+                      file_page = "https://commons.wikimedia.org/wiki/" + requests.utils.quote(title.replace(" ", "_"))
+                      return data, {
+                          "source": "Wikimedia Commons",
+                          "title": title,
+                          "author": author[:300],
+                          "license": license_name,
+                          "license_url": license_url,
+                          "file_page": file_page
+                      }
+              except Exception as e:
+                  print("Commons search issue:", str(e)[:180])
+              return None
+
+          def nasa_image(query):
+              try:
+                  r = session.get(
+                      "https://images-api.nasa.gov/search",
+                      params={"q": query, "media_type": "image"},
+                      timeout=25
+                  )
+                  items = r.json().get("collection", {}).get("items", [])[:10]
+                  candidates = []
+                  for item in items:
+                      data = item.get("data", [{}])[0]
+                      title = data.get("title", "")
+                      desc = data.get("description", "")
+                      score = relevance(query, title, desc)
+                      links = item.get("links", [])
+                      image_url = next(
+                          (x.get("href") for x in links
+                           if x.get("rel") == "preview"), None
+                      )
+                      if image_url and score >= 0.30:
+                          candidates.append((score, image_url, data))
+                  candidates.sort(reverse=True, key=lambda x: x[0])
+                  for score, url, data in candidates:
+                      raw = session.get(url, timeout=35).content
+                      if len(raw) > 12000:
+                          return raw, {
+                              "source": "NASA Image and Video Library",
+                              "title": data.get("title", ""),
+                              "author": data.get("center", "NASA"),
+                              "license": "NASA media",
+                              "license_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
+                              "file_page": data.get("nasa_id", "")
+                          }
+              except Exception as e:
+                  print("NASA search issue:", str(e)[:180])
+              return None
+
+          def ai_image(prompt, seed):
+              token = os.environ.get("CF_TOKEN")
+              account = os.environ.get("CF_ACCOUNT")
+              if not token or not account:
+                  print("Cloudflare secrets missing; AI fallback unavailable")
+                  return None
+
+              url = (
+                  "https://api.cloudflare.com/client/v4/accounts/"
+                  + account
+                  + "/ai/run/@cf/black-forest-labs/flux-2-klein-4b"
+              )
+              response = session.post(
+                  url,
+                  headers={"Authorization": "Bearer " + token},
+                  files={
+                      "prompt": (None, prompt),
+                      "width": (None, "1280"),
+                      "height": (None, "720"),
+                      "seed": (None, str(seed))
+                  },
+                  timeout=180
+              )
+              response.raise_for_status()
+              result = response.json().get("result", {})
+              encoded = result.get("image")
+              if not encoded:
+                  raise RuntimeError("Cloudflare returned no image")
+              return base64.b64decode(encoded)
 
           for index, scene in enumerate(scenes, 1):
-              scene = scene.strip()
-              filename = f"scene-{index:03d}.jpg"
-              path = os.path.join(OUT, filename)
+              match = re.search(r'SCENE\s+(\d+)', scene)
+              number = int(match.group(1)) if match else index
+              search_match = re.search(r'Search:\s*(.+)', scene)
+              query = search_match.group(1).strip() if search_match else ""
+              query = re.sub(r'[\[\]{}<>]', ' ', query)
+              query = query[:220]
 
-              if os.path.exists(path) and os.path.getsize(path) > 10000:
-                  print(f"Already generated: {filename}")
-                  generated += 1
-                  manifest.append({
-                      "scene": index,
-                      "file": filename,
-                      "description": scene
-                  })
+              if not query:
+                  print(f"Scene {number}: no search description; skipped")
                   continue
 
-              prompt = (
-                  "Create a photorealistic, high-end documentary photograph. "
-                  "Visual subject and direction: " + scene[:1200] +
-                  ". Historically and geographically accurate where applicable. "
-                  "Cinematic natural lighting, realistic textures, detailed "
-                  "environment, professional documentary cinematography, "
-                  "wide landscape composition, 16:9 framing. "
-                  "No text, no captions, no logos, no watermarks, no borders. "
-                  "Show the actual subject described, not a symbolic substitute."
+              print(f"\nSCENE {number}: {query}")
+              filename = os.path.join(OUT, f"scene-{number:03d}.jpg")
+              source_info = None
+              raw = None
+
+              # Search NASA for space, Earth, ocean and scientific subjects.
+              nasa_terms = words(query)
+              nasa_relevant = bool(
+                  nasa_terms & words("NASA space planet earth ocean satellite climate volcano moon")
               )
 
-              print(f"Generating AI image {index}/{len(scenes)}")
+              if nasa_relevant:
+                  result = nasa_image(query)
+                  if result:
+                      raw, source_info = result
 
-              try:
-                  response = requests.post(
-                      endpoint,
-                      headers=headers,
-                      json={
-                          "prompt": prompt[:2000],
-                          "steps": 4
-                      },
-                      timeout=240
+              # Wikimedia is the general real-image source.
+              if raw is None:
+                  result = commons_image(query)
+                  if result:
+                      raw, source_info = result
+
+              # If a relevant real image is unavailable, create an AI visual.
+              if raw is not None:
+                  try:
+                      if save_image(raw, filename):
+                          print("Saved real image:", source_info["source"])
+                      else:
+                          raw = None
+                  except Exception as e:
+                      print("Real image rejected:", str(e)[:150])
+                      raw = None
+
+              if raw is None:
+                  prompt = (
+                      "Create a highly realistic documentary visual, "
+                      "wide horizontal 16:9 composition, 1280 by 720. "
+                      "Subject: " + query + ". "
+                      "Accurate natural details, professional documentary "
+                      "photography, realistic lighting, clear subject, "
+                      "no text, no captions, no logos, no watermark. "
+                      "Do not invent map labels, borders or geographic names."
                   )
+                  try:
+                      raw = ai_image(prompt, 8100 + number)
+                      if save_image(raw, filename):
+                          source_info = {
+                              "source": "Cloudflare AI",
+                              "title": "AI-generated documentary visual",
+                              "author": "Cloudflare Workers AI",
+                              "license": "AI-generated",
+                              "license_url": "",
+                              "file_page": ""
+                          }
+                          print("Saved AI image")
+                      else:
+                          print("Duplicate AI image; skipped")
+                          continue
+                  except Exception as e:
+                      print("AI generation failed:", str(e)[:250])
+                      continue
 
-                  if response.status_code == 429:
-                      print("Cloudflare daily limit or capacity reached.")
-                      stopped = True
-                      break
+              record = {
+                  "scene": number,
+                  "search_query": query,
+                  "file": filename,
+                  "width": 1280,
+                  "height": 720,
+                  **source_info
+              }
+              manifest.append(record)
+              credits.append(
+                  f"SCENE {number}\n"
+                  f"Source: {source_info['source']}\n"
+                  f"Title: {source_info['title']}\n"
+                  f"Creator: {source_info['author']}\n"
+                  f"License: {source_info['license']}\n"
+                  f"License URL: {source_info['license_url']}\n"
+                  f"Source page: {source_info['file_page']}\n"
+              )
 
-                  response.raise_for_status()
-                  data = response.json()
-
-                  if not data.get("success"):
-                      raise RuntimeError(str(data.get("errors", data))[:500])
-
-                  image_data = data["result"]["image"]
-                  image_bytes = base64.b64decode(image_data)
-
-                  if not image_bytes.startswith(b"\xff\xd8"):
-                      raise RuntimeError("Generated image is not a valid JPEG")
-
-                  with open(path, "wb") as f:
-                      f.write(image_bytes)
-
-                  generated += 1
-                  manifest.append({
-                      "scene": index,
-                      "file": filename,
-                      "description": scene
-                  })
-
-                  print(f"Saved: {filename}")
-                  time.sleep(2)
-
-              except Exception as error:
-                  print(f"Scene {index} failed: {error}")
-                  continue
-
-          with open(
-              os.path.join(OUT, "visual-manifest.json"),
-              "w", encoding="utf-8"
-          ) as f:
+          with open("output/visual-manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-          with open(
-              os.path.join(OUT, "credits.txt"),
-              "w", encoding="utf-8"
-          ) as f:
-              f.write(
-                  "AI-generated images using Cloudflare Workers AI "
-                  "FLUX.1 schnell.\n"
-              )
-              for item in manifest:
-                  f.write(
-                      f"\nSCENE {item['scene']}\n"
-                      f"File: {item['file']}\n"
-                      f"Description: {item['description']}\n"
-                  )
+          with open("output/credits.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(credits))
 
-          print("Total scenes:", len(scenes))
-          print("AI images generated:", generated)
-          print("Stopped by quota:", stopped)
-
-          if generated == 0:
-              raise RuntimeError("No AI images were generated.")
+          print("\nVisual generation complete.")
+          print("Scenes in plan:", len(scenes))
+          print("Images created:", len(manifest))
+          print("Manifest: output/visual-manifest.json")
           PY
           
       - name: Upload Documentary Files
