@@ -582,12 +582,13 @@ jobs:
           if not visuals:
               raise RuntimeError("No visual directions found")
           PY
+      
       - name: Collect Documentary Visual Assets
-        timeout-minutes: 8
+        timeout-minutes: 12
         env:
           TOPIC: ${{ inputs.topic }}
         run: |
-          python - <<'PY'
+          python -u - <<'PY'
           import os
           import re
           import json
@@ -596,24 +597,21 @@ jobs:
           import hashlib
           import requests
           from pathlib import Path
-          from urllib.parse import urlparse
 
           PLAN = Path("output/visual-plan.txt")
           ASSET_DIR = Path("output/visual-assets")
-          CREDIT_FILE = Path("output/credits.txt")
-          MANIFEST_FILE = Path("output/visual-manifest.json")
-
           ASSET_DIR.mkdir(parents=True, exist_ok=True)
 
-          topic = os.environ.get("TOPIC", "Documentary")
-          MAX_BYTES = 8 * 1024 * 1024
+          TOPIC = os.environ.get("TOPIC", "Documentary")
+
+          API = "https://commons.wikimedia.org/w/api.php"
 
           session = requests.Session()
           session.headers.update({
-              "User-Agent": "DiscoveryRoomDocumentary/1.0 (educational media project)"
+              "User-Agent": "TheDiscoveryRoom/1.0 (documentary educational project)"
           })
 
-          print("Starting visual asset collection...", flush=True)
+          print("WIKIMEDIA DOCUMENTARY COLLECTOR STARTED", flush=True)
 
           if not PLAN.exists():
               raise RuntimeError("visual-plan.txt not found")
@@ -632,7 +630,7 @@ jobs:
           ]
 
           if not scenes:
-              raise RuntimeError("No scenes found in visual-plan.txt")
+              raise RuntimeError("No scenes found in visual plan")
 
           stop_words = set("""
           the a an and or of to in on at for with from into over under
@@ -641,39 +639,84 @@ jobs:
           cinematic documentary transition cut fade black absolute
           sound audio music drone deep low high effect effects
           dissolve zoom pan slow fast dramatic atmosphere
+          style styled animation animated graphic graphics
+          appears appearing gradually gradually darkens final
+          split screen satellite montage glowing futuristic sci
+          aesthetic resembling emphasis emphasizing
           """.split())
 
-          allowed_licenses = {"cc0", "pdm", "by", "by-sa"}
+          topic_words = [
+              w for w in re.findall(r"[A-Za-z0-9]+", TOPIC.lower())
+              if len(w) > 2 and w not in stop_words
+          ][:3]
 
+          allowed_licenses = (
+              "cc0",
+              "public domain",
+              "pdm",
+              "cc by",
+              "cc-by",
+              "cc by-sa",
+              "cc-by-sa"
+          )
+
+          seen_hashes = set()
           manifest = []
           credits = [
-              "THE DISCOVERY ROOM - VISUAL ASSET CREDITS",
-              "Only successfully downloaded assets are listed below.",
+              "THE DISCOVERY ROOM - WIKIMEDIA VISUAL ASSETS",
+              f"TOPIC: {TOPIC}",
               ""
           ]
 
-          seen_hashes = set()
+          def clean_text(value):
+              value = html.unescape(str(value or ""))
+              value = re.sub(r"<[^>]+>", " ", value)
+              return re.sub(r"\s+", " ", value).strip()
+
+          def meta(info, key):
+              return clean_text(
+                  info.get("extmetadata", {}).get(key, {}).get("value", "")
+              )
 
           def make_query(description):
-              words = re.findall(
-                  r"[A-Za-z0-9]+",
-                  description.lower()
-              )
+              words = re.findall(r"[A-Za-z0-9]+", description.lower())
 
               useful = []
               for word in words:
-                  if word not in stop_words and len(word) > 2:
-                      if word not in useful:
-                          useful.append(word)
+                  if (
+                      len(word) > 2
+                      and word not in stop_words
+                      and word not in useful
+                  ):
+                      useful.append(word)
 
-              query = " ".join(useful[:7])
+              # Add topic keywords to improve subject relevance.
+              for word in topic_words:
+                  if word not in useful:
+                      useful.append(word)
 
-              if len(query) < 5:
-                  query = topic
+              return " ".join(useful[:7]) or TOPIC
 
-              return query[:100]
+          def license_allowed(info):
+              license_name = meta(info, "LicenseShortName").lower()
+              license_url = meta(info, "LicenseUrl").lower()
 
-          def valid_image(data):
+              if any(x in license_name for x in (
+                  "noncommercial", "nc-", "nd-", "no derivatives"
+              )):
+                  return False
+
+              if any(x in license_url for x in (
+                  "by-nc", "by-nd", "noncommercial"
+              )):
+                  return False
+
+              return any(
+                  item in license_name
+                  for item in allowed_licenses
+              )
+
+          def image_extension(data):
               if data.startswith(b"\xff\xd8\xff"):
                   return "jpg"
               if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -684,26 +727,59 @@ jobs:
                   return "webp"
               return None
 
-          def download_image(url, scene_number):
-              if not url:
-                  return None
-
+          def search_commons(query):
               try:
                   response = session.get(
+                      API,
+                      params={
+                          "action": "query",
+                          "format": "json",
+                          "generator": "search",
+                          "gsrsearch": query,
+                          "gsrnamespace": 6,
+                          "gsrlimit": 8,
+                          "prop": "imageinfo",
+                          "iiprop": "url|extmetadata",
+                          "iiurlwidth": 1280
+                      },
+                      timeout=(4, 8)
+                  )
+
+                  response.raise_for_status()
+                  data = response.json()
+
+                  pages = data.get("query", {}).get("pages", {})
+                  return list(pages.values())
+
+              except Exception as error:
+                  print(
+                      "Commons search unavailable:",
+                      str(error)[:150],
+                      flush=True
+                  )
+                  return []
+
+          def download_candidate(page, scene_number):
+              try:
+                  info_list = page.get("imageinfo", [])
+                  if not info_list:
+                      return None
+
+                  info = info_list[0]
+
+                  if not license_allowed(info):
+                      return None
+
+                  url = info.get("thumburl") or info.get("url")
+                  if not url:
+                      return None
+
+                  response = session.get(
                       url,
-                      timeout=(5, 10),
-                      stream=True,
-                      allow_redirects=True
+                      timeout=(4, 7),
+                      stream=True
                   )
                   response.raise_for_status()
-
-                  content_type = response.headers.get(
-                      "Content-Type", ""
-                  ).lower()
-
-                  if not content_type.startswith("image/"):
-                      response.close()
-                      return None
 
                   data = bytearray()
 
@@ -711,14 +787,13 @@ jobs:
                       if chunk:
                           data.extend(chunk)
 
-                      if len(data) > MAX_BYTES:
+                      if len(data) > 8 * 1024 * 1024:
                           response.close()
                           return None
 
                   response.close()
 
-                  extension = valid_image(bytes(data))
-
+                  extension = image_extension(bytes(data))
                   if not extension:
                       return None
 
@@ -737,85 +812,21 @@ jobs:
                   path.write_bytes(data)
 
                   return {
-                      "file": str(path),
                       "filename": filename,
-                      "sha256": digest
+                      "file": str(path),
+                      "sha256": digest,
+                      "title": clean_text(page.get("title")),
+                      "creator": meta(info, "Artist"),
+                      "credit": meta(info, "Credit"),
+                      "license": meta(info, "LicenseShortName"),
+                      "license_url": meta(info, "LicenseUrl"),
+                      "source": info.get("descriptionurl", "")
                   }
 
               except Exception as error:
                   print(
-                      "Image download skipped:",
-                      str(error)[:160],
-                      flush=True
-                  )
-                  return None
-
-          def search_openverse(query, scene_number):
-              try:
-                  print(
-                      f"Scene {scene_number}: Searching Openverse...",
-                      flush=True
-                  )
-
-                  response = session.get(
-                      "https://api.openverse.org/v1/images/",
-                      params={
-                          "q": query,
-                          "page_size": 8,
-                          "license": "cc0,pdm,by,by-sa",
-                          "license_type": "commercial"
-                      },
-                      timeout=(5, 12)
-                  )
-
-                  if response.status_code == 429:
-                      print(
-                          "Openverse rate limit. Using fallback.",
-                          flush=True
-                      )
-                      return None
-
-                  response.raise_for_status()
-                  results = response.json().get("results", [])
-
-                  for item in results:
-                      license_code = str(
-                          item.get("license", "")
-                      ).lower()
-
-                      if license_code not in allowed_licenses:
-                          continue
-
-                      title = item.get("title") or "Untitled"
-                      creator = item.get("creator") or "Unknown"
-                      source = item.get("foreign_landing_url") or ""
-                      license_url = item.get("license_url") or ""
-
-                      for image_url in [
-                          item.get("url"),
-                          item.get("thumbnail")
-                      ]:
-                          downloaded = download_image(
-                              image_url,
-                              scene_number
-                          )
-
-                          if downloaded:
-                              return {
-                                  **downloaded,
-                                  "title": title,
-                                  "creator": creator,
-                                  "license": license_code,
-                                  "license_url": license_url,
-                                  "source": source
-                              }
-
-                  return None
-
-              except Exception as error:
-                  print(
-                      "Openverse search skipped:",
-                      str(error)[:160],
+                      "Download skipped:",
+                      str(error)[:120],
                       flush=True
                   )
                   return None
@@ -824,10 +835,10 @@ jobs:
               filename = f"scene-{scene_number:03d}-graphic.svg"
               path = ASSET_DIR / filename
 
-              clean = re.sub(r"\s+", " ", description).strip()
-              clean = clean[:180]
+              words = re.sub(
+                  r"\s+", " ", description
+              ).strip().split()
 
-              words = clean.split()
               lines = []
               current = ""
 
@@ -844,9 +855,9 @@ jobs:
               lines = lines[:4]
 
               text_lines = ""
-              for index, line in enumerate(lines):
+              for i, line in enumerate(lines):
                   text_lines += (
-                      f'<text x="70" y="{390 + index * 48}" '
+                      f'<text x="75" y="{385 + i * 48}" '
                       f'font-size="27" fill="#d7dce7">'
                       f'{html.escape(line)}</text>'
                   )
@@ -854,31 +865,27 @@ jobs:
               svg = f'''<svg xmlns="http://www.w3.org/2000/svg"
               width="1280" height="720" viewBox="0 0 1280 720">
               <defs>
-                <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0" stop-color="#07111f"/>
-                  <stop offset="1" stop-color="#172b43"/>
-                </linearGradient>
+              <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#07111f"/>
+              <stop offset="1" stop-color="#172b43"/>
+              </linearGradient>
               </defs>
               <rect width="1280" height="720" fill="url(#bg)"/>
-              <circle cx="1080" cy="130" r="220"
-                fill="none" stroke="#b89b63" stroke-opacity=".22"
-                stroke-width="2"/>
-              <circle cx="1080" cy="130" r="160"
-                fill="none" stroke="#b89b63" stroke-opacity=".16"
-                stroke-width="2"/>
-              <path d="M70 300 H1210" stroke="#b89b63"
-                stroke-opacity=".65" stroke-width="2"/>
-              <text x="70" y="115" font-size="25"
-                letter-spacing="7" fill="#b89b63">
-                THE DISCOVERY ROOM
-              </text>
-              <text x="70" y="225" font-size="48"
-                fill="#ffffff" font-weight="bold">
-                SCENE {scene_number:03d}
-              </text>
+              <circle cx="1080" cy="130" r="220" fill="none"
+              stroke="#b89b63" stroke-opacity=".22" stroke-width="2"/>
+              <circle cx="1080" cy="130" r="150" fill="none"
+              stroke="#b89b63" stroke-opacity=".16" stroke-width="2"/>
+              <text x="75" y="115" font-size="25"
+              letter-spacing="7" fill="#b89b63">
+              THE DISCOVERY ROOM</text>
+              <text x="75" y="235" font-size="48"
+              fill="#ffffff" font-weight="bold">
+              SCENE {scene_number:03d}</text>
+              <path d="M75 300 H1200" stroke="#b89b63"
+              stroke-opacity=".65" stroke-width="2"/>
               {text_lines}
-              <text x="70" y="650" font-size="20"
-                fill="#aebbd0">KHOJ KE PAAR</text>
+              <text x="75" y="650" font-size="20"
+              fill="#aebbd0">KHOJ KE PAAR</text>
               </svg>'''
 
               path.write_text(svg, encoding="utf-8")
@@ -887,13 +894,9 @@ jobs:
           total_images = 0
           total_graphics = 0
 
-          credits.append(f"TOPIC: {topic}")
-          credits.append(f"TOTAL SCENES: {len(scenes)}")
-          credits.append("")
-
           for index, scene in enumerate(scenes, 1):
               print(
-                  f"\nProcessing scene {index}/{len(scenes)}",
+                  f"\nSCENE {index}/{len(scenes)}",
                   flush=True
               )
 
@@ -905,17 +908,21 @@ jobs:
               )
 
               query = make_query(description)
+              print("Search query:", query, flush=True)
 
               entry = {
                   "scene": index,
                   "description": description,
-                  "search_query": query,
-                  "status": "fallback_graphic"
+                  "search_query": query
               }
 
-              print("Search:", query, flush=True)
+              candidates = search_commons(query)
+              result = None
 
-              result = search_openverse(query, index)
+              for candidate in candidates[:4]:
+                  result = download_candidate(candidate, index)
+                  if result:
+                      break
 
               if result:
                   entry.update(result)
@@ -928,6 +935,7 @@ jobs:
                       f"File: {result['filename']}",
                       f"Title: {result['title']}",
                       f"Creator: {result['creator']}",
+                      f"Credit: {result['credit']}",
                       f"License: {result['license']}",
                       f"License URL: {result['license_url']}",
                       f"Source: {result['source']}",
@@ -943,11 +951,13 @@ jobs:
               else:
                   filename = create_fallback(
                       index,
-                      description or topic
+                      description or TOPIC
                   )
 
-                  entry["file"] = str(ASSET_DIR / filename)
+                  entry["status"] = "fallback_graphic"
                   entry["filename"] = filename
+                  entry["file"] = str(ASSET_DIR / filename)
+
                   total_graphics += 1
 
                   credits.extend([
@@ -959,27 +969,22 @@ jobs:
                   ])
 
                   print(
-                      "Using fallback graphic:",
+                      "Fallback created:",
                       filename,
                       flush=True
                   )
 
               manifest.append(entry)
 
-              # Small pause to avoid sending requests too quickly.
-              time.sleep(0.5)
+              time.sleep(0.3)
 
-          CREDIT_FILE.write_text(
+          Path("output/credits.txt").write_text(
               "\n".join(credits),
               encoding="utf-8"
           )
 
-          MANIFEST_FILE.write_text(
-              json.dumps(
-                  manifest,
-                  ensure_ascii=False,
-                  indent=2
-              ),
+          Path("output/visual-manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2),
               encoding="utf-8"
           )
 
@@ -989,6 +994,7 @@ jobs:
           print("Generated graphics:", total_graphics, flush=True)
           print("Credits and manifest saved.", flush=True)
           PY
+          
       - name: Upload Documentary Files
         if: always()
         uses: actions/upload-artifact@v4
