@@ -583,421 +583,153 @@ jobs:
               raise RuntimeError("No visual directions found")
           PY
       
-      - name: Collect Documentary Visual Assets
-        timeout-minutes: 12
+      - name: Generate AI Documentary Images
         env:
-          TOPIC: ${{ inputs.topic }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          python -u - <<'PY'
-          import os, re, json, time, html, hashlib, shutil
+          python - <<'PY'
+          import os
+          import re
+          import json
+          import base64
+          import time
           import requests
-          from pathlib import Path
 
-          TOPIC = os.environ.get("TOPIC", "Documentary")
-          PLAN = Path("output/visual-plan.txt")
-          ASSETS = Path("output/visual-assets")
-          API = "https://commons.wikimedia.org/w/api.php"
+          PLAN = "output/visual-plan.txt"
+          OUT = "output/visual-assets"
+          MODEL = "@cf/black-forest-labs/flux-1-schnell"
 
-          if not PLAN.exists():
-              raise RuntimeError("Visual plan not found")
+          token = os.environ["CLOUDFLARE_API_TOKEN"]
+          account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
 
-          if ASSETS.exists():
-              shutil.rmtree(ASSETS)
-          ASSETS.mkdir(parents=True)
+          os.makedirs(OUT, exist_ok=True)
 
-          session = requests.Session()
-          session.headers.update({
-              "User-Agent": "TheDiscoveryRoom/2.0 (educational documentary)"
-          })
+          with open(PLAN, encoding="utf-8") as f:
+              content = f.read()
 
-          raw = PLAN.read_text(encoding="utf-8", errors="replace")
-          scenes = re.split(r"(?=SCENE\s+\d+)", raw, flags=re.I)
-          scenes = [s.strip() for s in scenes if re.match(r"SCENE\s+\d+", s.strip(), re.I)]
+          scenes = re.findall(
+              r"SCENE\s+\d+\s*\n(.*?)(?=\nSCENE\s+\d+|\Z)",
+              content, re.S | re.I
+          )
 
           if not scenes:
-              raise RuntimeError("No scenes found")
+              raise RuntimeError("No visual scenes found")
 
-          def classify(desc):
-              d = desc.lower()
+          endpoint = (
+              f"https://api.cloudflare.com/client/v4/accounts/"
+              f"{account}/ai/run/{MODEL}"
+          )
 
-              if any(x in d for x in ["miami", "bermuda", "san juan", "triangle", "caribbean", "map"]):
-                  return "map"
-              if any(x in d for x in ["methane", "gas bubble", "ocean floor"]):
-                  return "methane"
-              if any(x in d for x in ["hexagonal cloud", "cloud formation", "micro-burst", "microburst"]):
-                  return "clouds"
-              if any(x in d for x in ["radio", "radar", "signal", "static", "compass"]):
-                  return "radar"
-              if any(x in d for x in ["portal", "wormhole", "time warp", "ancient ruins"]):
-                  return "portal"
-              if any(x in d for x in ["airplane", "aircraft", "bomber", "avenger", "cockpit", "flight"]):
-                  return "plane"
-              if any(x in d for x in ["ship", "vessel", "warship", "cargo", "sailing", "naval"]):
-                  return "ship"
-              return "ocean"
-
-          SEARCHES = {
-              "map": "Bermuda Triangle map Miami Bermuda San Juan",
-              "methane": "methane bubbles ocean floor underwater",
-              "clouds": "hexagonal clouds satellite ocean",
-              "radar": "aircraft radar navigation equipment",
-              "portal": "deep ocean underwater blue",
-              "plane": "airplane aircraft flying sky",
-              "ship": "cargo ship ocean storm",
-              "ocean": "deep ocean waves aerial"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json"
           }
 
-          def search_query(kind, desc):
-              d = desc.lower()
-              if kind == "plane" and "avenger" in d:
-                  return "Grumman TBF Avenger aircraft"
-              if kind == "ship" and ("columbus" in d or "sailing" in d):
-                  return "historical sailing ship"
-              if kind == "ship" and "cyclops" in d:
-                  return "USS Cyclops collier ship"
-              return SEARCHES[kind]
-
-          def metadata(info, key):
-              value = info.get("extmetadata", {}).get(key, {}).get("value", "")
-              value = html.unescape(re.sub(r"<[^>]+>", " ", str(value)))
-              return re.sub(r"\s+", " ", value).strip()
-
-          def allowed(info, title):
-              title_lower = title.lower()
-              if title_lower.endswith((".pdf", ".djvu", ".djv", ".tif")):
-                  return False
-
-              mime = info.get("mime", "")
-              if not mime.startswith("image/"):
-                  return False
-
-              license_name = metadata(info, "LicenseShortName").lower()
-              license_url = metadata(info, "LicenseUrl").lower()
-
-              if any(x in license_name + license_url for x in [
-                  "noncommercial", "by-nc", "by-nd", "no derivatives"
-              ]):
-                  return False
-
-              return any(x in license_name for x in [
-                  "public domain", "cc0", "cc by", "cc-by", "cc by-sa", "cc-by-sa"
-              ])
-
-          def find_image(query):
-              try:
-                  response = session.get(API, params={
-                      "action": "query",
-                      "format": "json",
-                      "generator": "search",
-                      "gsrsearch": query,
-                      "gsrnamespace": 6,
-                      "gsrlimit": 12,
-                      "prop": "imageinfo",
-                      "iiprop": "url|mime|extmetadata",
-                      "iiurlwidth": 1280
-                  }, timeout=(5, 12))
-                  response.raise_for_status()
-                  pages = response.json().get("query", {}).get("pages", {})
-              except Exception as e:
-                  print("Search error:", str(e)[:150], flush=True)
-                  return None
-
-              candidates = sorted(pages.values(), key=lambda p: p.get("index", 999))
-
-              for page in candidates:
-                  title = page.get("title", "")
-                  infos = page.get("imageinfo", [])
-                  if not infos:
-                      continue
-
-                  info = infos[0]
-                  if not allowed(info, title):
-                      continue
-
-                  url = info.get("thumburl") or info.get("url")
-                  if not url:
-                      continue
-
-                  try:
-                      r = session.get(url, timeout=(5, 12), stream=True)
-                      r.raise_for_status()
-                      data = bytearray()
-
-                      for chunk in r.iter_content(65536):
-                          if chunk:
-                              data.extend(chunk)
-                          if len(data) > 8 * 1024 * 1024:
-                              break
-                      r.close()
-
-                      if len(data) > 8 * 1024 * 1024:
-                          continue
-
-                      b = bytes(data)
-                      if not (
-                          b.startswith(b"\xff\xd8\xff")
-                          or b.startswith(b"\x89PNG\r\n\x1a\n")
-                          or b.startswith((b"GIF87a", b"GIF89a"))
-                          or (b.startswith(b"RIFF") and b[8:12] == b"WEBP")
-                      ):
-                          continue
-
-                      ext = (
-                          "jpg" if b.startswith(b"\xff\xd8\xff") else
-                          "png" if b.startswith(b"\x89PNG") else
-                          "gif" if b.startswith((b"GIF87a", b"GIF89a")) else
-                          "webp"
-                      )
-
-                      return {
-                          "data": b,
-                          "extension": ext,
-                          "title": title,
-                          "creator": metadata(info, "Artist"),
-                          "license": metadata(info, "LicenseShortName"),
-                          "license_url": metadata(info, "LicenseUrl"),
-                          "source": info.get("descriptionurl", "")
-                      }
-
-                  except Exception:
-                      continue
-
-              return None
-
-          def svg_graphic(kind, number):
-              common = """
-              <defs>
-                <linearGradient id="bg" x2="0" y2="1">
-                  <stop offset="0" stop-color="#06101e"/>
-                  <stop offset="1" stop-color="#12334b"/>
-                </linearGradient>
-                <linearGradient id="sea" x2="0" y2="1">
-                  <stop offset="0" stop-color="#147b91"/>
-                  <stop offset="1" stop-color="#061b30"/>
-                </linearGradient>
-                <radialGradient id="glow">
-                  <stop offset="0" stop-color="#55d5e5" stop-opacity=".45"/>
-                  <stop offset="1" stop-color="#55d5e5" stop-opacity="0"/>
-                </radialGradient>
-              </defs>
-              <rect width="1280" height="720" fill="url(#bg)"/>
-              <circle cx="940" cy="180" r="260" fill="url(#glow)"/>
-              <path d="M0 470 Q160 420 320 470 T640 470 T960 470 T1280 470 V720 H0Z" fill="url(#sea)"/>
-              <path d="M0 515 Q160 465 320 515 T640 515 T960 515 T1280 515"
-                    fill="none" stroke="#61c9d5" stroke-opacity=".55" stroke-width="4"/>
-              <path d="M0 580 Q160 530 320 580 T640 580 T960 580 T1280 580"
-                    fill="none" stroke="#61c9d5" stroke-opacity=".28" stroke-width="3"/>
-              """
-
-              ship = """
-              <g transform="translate(0,0)">
-                <path d="M300 420 L980 420 L880 520 L405 520Z" fill="#111b2a" stroke="#d3b879" stroke-width="5"/>
-                <rect x="490" y="345" width="340" height="75" fill="#263e52"/>
-                <rect x="540" y="300" width="90" height="45" fill="#a7bac7"/>
-                <rect x="655" y="300" width="90" height="45" fill="#c2a66e"/>
-                <rect x="770" y="300" width="45" height="45" fill="#a7bac7"/>
-                <path d="M560 300 V255 M730 300 V245" stroke="#e5d2a4" stroke-width="8"/>
-                <path d="M300 535 Q440 500 580 535 T860 535 T1160 535" fill="none" stroke="#72d5e2" stroke-width="5"/>
-              </g>
-              """
-
-              sailing = """
-              <path d="M300 490 L980 490 L850 550 L420 550Z" fill="#111b2a" stroke="#d3b879" stroke-width="5"/>
-              <path d="M600 205 V490 M760 245 V490" stroke="#c9b58c" stroke-width="9"/>
-              <path d="M590 225 L420 445 L590 445Z" fill="#e0d6bb"/>
-              <path d="M610 245 L740 440 L610 440Z" fill="#b8c5cc"/>
-              <path d="M770 265 L900 445 L770 445Z" fill="#e0d6bb"/>
-              """
-
-              plane = """
-              <g transform="translate(0,0)" fill="#d6e4e9" stroke="#a7cbd5" stroke-width="5">
-                <path d="M190 360 L550 330 L720 160 L785 165 L700 330 L1060 300 L1110 330 L700 390 L620 520 L565 525 L585 400 L220 410Z"/>
-              </g>
-              <g fill="none" stroke="#8bd7e2" stroke-width="4" opacity=".6">
-                <path d="M150 200 Q230 150 320 200 M870 150 Q970 95 1080 150"/>
-                <path d="M100 250 Q180 210 260 250 M900 220 Q1000 175 1110 220"/>
-              </g>
-              """
-
-              map_art = """
-              <path d="M90 160 L240 110 L350 155 L390 260 L330 340 L220 330 L160 270Z"
-                    fill="#244e53" stroke="#80c4b0" stroke-width="4"/>
-              <path d="M880 120 L1050 90 L1170 160 L1130 280 L1000 300 L900 235Z"
-                    fill="#244e53" stroke="#80c4b0" stroke-width="4"/>
-              <path d="M480 450 L550 430 L590 465 L550 500Z"
-                    fill="#244e53" stroke="#80c4b0" stroke-width="3"/>
-              <g fill="#f0c36b" stroke="#fff" stroke-width="3">
-                <circle cx="270" cy="290" r="11"/>
-                <circle cx="960" cy="190" r="11"/>
-                <circle cx="550" cy="465" r="11"/>
-              </g>
-              <path d="M270 290 L960 190 L550 465 Z" fill="#e4b75f" fill-opacity=".12"
-                    stroke="#e4b75f" stroke-width="5" stroke-dasharray="14 10"/>
-              <g fill="#ffffff" font-size="22" font-family="Arial">
-                <text x="180" y="275">MIAMI</text>
-                <text x="975" y="185">BERMUDA</text>
-                <text x="565" y="490">SAN JUAN</text>
-              </g>
-              """
-
-              methane = """
-              <path d="M0 600 Q300 520 600 610 T1280 600 V720 H0Z" fill="#132b40"/>
-              <path d="M150 620 Q400 570 650 625 T1150 620" fill="none" stroke="#c1a477" stroke-width="9"/>
-              <g fill="none" stroke="#8ce4e7" stroke-width="5">
-                <circle cx="390" cy="510" r="22"/><circle cx="430" cy="420" r="15"/>
-                <circle cx="470" cy="330" r="25"/><circle cx="780" cy="520" r="18"/>
-                <circle cx="820" cy="425" r="30"/><circle cx="860" cy="320" r="13"/>
-                <circle cx="700" cy="250" r="18"/>
-              </g>
-              """
-
-              clouds = """
-              <g fill="#b9cbd5" fill-opacity=".75">
-                <path d="M190 350 Q170 270 260 250 Q300 160 390 225 Q470 150 530 260 Q630 260 610 360Z"/>
-                <path d="M650 340 Q630 250 720 225 Q770 140 850 215 Q930 155 1000 260 Q1100 260 1080 350Z"/>
-              </g>
-              <g stroke="#8ce4e7" stroke-width="5" fill="none">
-                <path d="M180 410 Q350 370 520 410 T900 410 T1200 410"/>
-                <path d="M250 455 Q420 415 590 455 T970 455"/>
-              </g>
-              """
-
-              radar = """
-              <g transform="translate(640 365)">
-                <circle r="230" fill="#061b2a" stroke="#55cbd6" stroke-width="5"/>
-                <circle r="165" fill="none" stroke="#55cbd6" stroke-opacity=".5" stroke-width="3"/>
-                <circle r="90" fill="none" stroke="#55cbd6" stroke-opacity=".5" stroke-width="3"/>
-                <path d="M-230 0 H230 M0 -230 V230" stroke="#55cbd6" stroke-opacity=".4" stroke-width="2"/>
-                <path d="M0 0 L190 -130 A230 230 0 0 1 215 80Z" fill="#55d5e5" fill-opacity=".18"/>
-                <circle cx="95" cy="-70" r="9" fill="#f2d27b"/>
-                <circle cx="-110" cy="80" r="7" fill="#f2d27b"/>
-              </g>
-              """
-
-              portal = """
-              <g fill="none" stroke="#64d7e4">
-                <ellipse cx="640" cy="390" rx="290" ry="110" stroke-width="8"/>
-                <ellipse cx="640" cy="390" rx="220" ry="80" stroke-width="5" opacity=".8"/>
-                <ellipse cx="640" cy="390" rx="140" ry="50" stroke-width="4" opacity=".6"/>
-              </g>
-              """
-
-              ocean = """
-              <circle cx="960" cy="170" r="75" fill="#c6d6d9" opacity=".85"/>
-              <path d="M0 390 Q160 310 320 390 T640 390 T960 390 T1280 390"
-                    fill="none" stroke="#74dce5" stroke-width="5"/>
-              """
-
-              art = {
-                  "ship": ship,
-                  "plane": plane,
-                  "map": map_art,
-                  "methane": methane,
-                  "clouds": clouds,
-                  "radar": radar,
-                  "portal": portal,
-                  "ocean": ocean
-              }.get(kind, ocean)
-
-              return f'''<svg xmlns="http://www.w3.org/2000/svg"
-                width="1280" height="720" viewBox="0 0 1280 720">
-                {common}
-                {art}
-                <text x="48" y="675" fill="#d6c08d" font-size="18"
-                  letter-spacing="5" font-family="Arial">THE DISCOVERY ROOM</text>
-                </svg>'''
-
           manifest = []
-          credits = ["THE DISCOVERY ROOM - VISUAL ASSET CREDITS", ""]
+          generated = 0
+          stopped = False
 
-          total_images = 0
-          total_graphics = 0
+          for index, scene in enumerate(scenes, 1):
+              scene = scene.strip()
+              filename = f"scene-{index:03d}.jpg"
+              path = os.path.join(OUT, filename)
 
-          for i, scene in enumerate(scenes, 1):
-              lines = scene.splitlines()
-              description = " ".join(x.strip() for x in lines[1:] if x.strip())
-
-              kind = classify(description)
-              query = search_query(kind, description)
-
-              print(f"\nSCENE {i}/{len(scenes)} - {kind}", flush=True)
-              print("Search:", query, flush=True)
-
-              entry = {
-                  "scene": i,
-                  "description": description,
-                  "visual_type": kind,
-                  "search_query": query
-              }
-
-              result = find_image(query)
-
-              if result:
-                  filename = f"scene-{i:03d}.{result['extension']}"
-                  (ASSETS / filename).write_bytes(result["data"])
-
-                  entry.update({
-                      "status": "image_downloaded",
-                      "filename": filename,
-                      "file": str(ASSETS / filename),
-                      "title": result["title"],
-                      "creator": result["creator"],
-                      "license": result["license"],
-                      "license_url": result["license_url"],
-                      "source": result["source"]
+              if os.path.exists(path) and os.path.getsize(path) > 10000:
+                  print(f"Already generated: {filename}")
+                  generated += 1
+                  manifest.append({
+                      "scene": index,
+                      "file": filename,
+                      "description": scene
                   })
+                  continue
 
-                  credits.extend([
-                      f"SCENE {i}",
-                      f"File: {filename}",
-                      f"Title: {result['title']}",
-                      f"Creator: {result['creator']}",
-                      f"License: {result['license']}",
-                      f"License URL: {result['license_url']}",
-                      f"Source: {result['source']}",
-                      ""
-                  ])
-                  total_images += 1
-                  print("Relevant image downloaded:", filename, flush=True)
+              prompt = (
+                  "Create a photorealistic, high-end documentary photograph. "
+                  "Visual subject and direction: " + scene[:1200] +
+                  ". Historically and geographically accurate where applicable. "
+                  "Cinematic natural lighting, realistic textures, detailed "
+                  "environment, professional documentary cinematography, "
+                  "wide landscape composition, 16:9 framing. "
+                  "No text, no captions, no logos, no watermarks, no borders. "
+                  "Show the actual subject described, not a symbolic substitute."
+              )
 
-              else:
-                  filename = f"scene-{i:03d}-graphic.svg"
-                  (ASSETS / filename).write_text(
-                      svg_graphic(kind, i), encoding="utf-8"
+              print(f"Generating AI image {index}/{len(scenes)}")
+
+              try:
+                  response = requests.post(
+                      endpoint,
+                      headers=headers,
+                      json={
+                          "prompt": prompt[:2000],
+                          "steps": 4
+                      },
+                      timeout=240
                   )
 
-                  entry.update({
-                      "status": "illustrated_fallback",
-                      "filename": filename,
-                      "file": str(ASSETS / filename)
+                  if response.status_code == 429:
+                      print("Cloudflare daily limit or capacity reached.")
+                      stopped = True
+                      break
+
+                  response.raise_for_status()
+                  data = response.json()
+
+                  if not data.get("success"):
+                      raise RuntimeError(str(data.get("errors", data))[:500])
+
+                  image_data = data["result"]["image"]
+                  image_bytes = base64.b64decode(image_data)
+
+                  if not image_bytes.startswith(b"\xff\xd8"):
+                      raise RuntimeError("Generated image is not a valid JPEG")
+
+                  with open(path, "wb") as f:
+                      f.write(image_bytes)
+
+                  generated += 1
+                  manifest.append({
+                      "scene": index,
+                      "file": filename,
+                      "description": scene
                   })
 
-                  credits.extend([
-                      f"SCENE {i}",
-                      f"Fallback illustration: {filename}",
-                      f"Visual type: {kind}",
-                      "Original vector illustration generated by The Discovery Room.",
-                      ""
-                  ])
-                  total_graphics += 1
-                  print("Illustration created:", filename, flush=True)
+                  print(f"Saved: {filename}")
+                  time.sleep(2)
 
-              manifest.append(entry)
-              time.sleep(0.5)
+              except Exception as error:
+                  print(f"Scene {index} failed: {error}")
+                  continue
 
-          Path("output/credits.txt").write_text(
-              "\n".join(credits), encoding="utf-8"
-          )
+          with open(
+              os.path.join(OUT, "visual-manifest.json"),
+              "w", encoding="utf-8"
+          ) as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-          Path("output/visual-manifest.json").write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2),
-              encoding="utf-8"
-          )
+          with open(
+              os.path.join(OUT, "credits.txt"),
+              "w", encoding="utf-8"
+          ) as f:
+              f.write(
+                  "AI-generated images using Cloudflare Workers AI "
+                  "FLUX.1 schnell.\n"
+              )
+              for item in manifest:
+                  f.write(
+                      f"\nSCENE {item['scene']}\n"
+                      f"File: {item['file']}\n"
+                      f"Description: {item['description']}\n"
+                  )
 
-          print("\nVISUAL COLLECTION COMPLETE", flush=True)
-          print("Total scenes:", len(scenes), flush=True)
-          print("Real images:", total_images, flush=True)
-          print("Vector illustrations:", total_graphics, flush=True)
+          print("Total scenes:", len(scenes))
+          print("AI images generated:", generated)
+          print("Stopped by quota:", stopped)
+
+          if generated == 0:
+              raise RuntimeError("No AI images were generated.")
           PY
           
       - name: Upload Documentary Files
