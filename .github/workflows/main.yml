@@ -918,7 +918,7 @@ jobs:
                       print('Scene could not be generated; leaving explicit missing-scene record.', flush=True)
                       manifest.append({'scene': number, 'description': description, 'status': 'missing', 'file': '', 'width': 0, 'height': 0})
                       continue
-                            info.update({
+              info.update({
                   'scene': number,
                   'description': description,
                   'file': filename,
