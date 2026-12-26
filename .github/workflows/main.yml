@@ -651,7 +651,7 @@ jobs:
               result_words = words(title + " " + desc)
 
               if not query_words:
-              return 0
+                  return 0
 
               matched = query_words & result_words
               ratio = len(matched) / len(query_words)
@@ -665,12 +665,12 @@ jobs:
               meaningful = query_words - generic
 
               if len(meaningful) < 2:
-              return 0
+                  return 0
 
               meaningful_matches = meaningful & result_words
 
               if len(meaningful_matches) < 2:
-              return 0
+                  return 0
 
               return ratio
 
