@@ -647,9 +647,32 @@ jobs:
               return set(re.findall(r'[a-z0-9]{3,}', t.lower())) - STOP
 
           def score(q, title, desc=""):
-              a = words(q)
-              b = words(title + " " + desc)
-              return len(a & b) / max(1, len(a))
+              query_words = words(q)
+              result_words = words(title + " " + desc)
+
+              if not query_words:
+              return 0
+
+              matched = query_words & result_words
+              ratio = len(matched) / len(query_words)
+
+              generic = {
+              "image", "photo", "visual", "view", "scene",
+              "ocean", "water", "sky", "cloud", "earth",
+              "historic", "historical", "archive", "picture"
+              }
+
+              meaningful = query_words - generic
+
+              if len(meaningful) < 2:
+              return 0
+
+              meaningful_matches = meaningful & result_words
+
+              if len(meaningful_matches) < 2:
+              return 0
+
+              return ratio
 
           def clean_meta(info, key):
               value = info.get("extmetadata", {}).get(key, {}).get("value", "")
