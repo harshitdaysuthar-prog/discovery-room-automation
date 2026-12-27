@@ -900,7 +900,7 @@ jobs:
               draw.text((72, 610), f'ILLUSTRATIVE VISUAL  |  SCENE {number:02d}', font=font, fill=(230,235,240,230))
               image = Image.alpha_composite(image, overlay).convert('RGB').filter(ImageFilter.GaussianBlur(0.25))
               image.save(filename, 'JPEG', quality=90, optimize=True)
-                            with open(filename, 'rb') as f:
+              with open(filename, 'rb') as f:
                   raw = f.read()
               with Image.open(BytesIO(raw)) as im:
                   digest = hashlib.sha256(im.tobytes()).hexdigest()
