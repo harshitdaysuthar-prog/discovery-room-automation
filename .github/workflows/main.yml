@@ -582,9 +582,8 @@ jobs:
           if not visuals:
               raise RuntimeError("No visual directions found")
           PY
-      
-      
-      - name: Generate Hybrid Documentary Images
+    
+      - name: Generate Verified Documentary Images
         timeout-minutes: 25
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -592,492 +591,353 @@ jobs:
         run: |
           pip install requests pillow matplotlib numpy
           python -u - <<'PY'
-          import os, re, json, base64, hashlib, time, html, random
+          import os, re, json, time, html, hashlib, base64
           from io import BytesIO
           from urllib.parse import quote
           import requests
-          import numpy as np
-          from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter
+          from PIL import Image, ImageOps
           import matplotlib
-          matplotlib.use('Agg')
+          matplotlib.use("Agg")
           import matplotlib.pyplot as plt
           from matplotlib.patches import Polygon
 
-          OUT = 'output/visual-assets'
+          OUT = "output/visual-assets"
           os.makedirs(OUT, exist_ok=True)
           for name in os.listdir(OUT):
               path = os.path.join(OUT, name)
               if os.path.isfile(path):
                   os.remove(path)
 
-          with open('output/visual-plan.txt', encoding='utf-8') as f:
+          with open("output/visual-plan.txt", encoding="utf-8") as f:
               plan = f.read()
-          blocks = list(re.finditer(r'(?m)^SCENE\s+(\d+)\s*$', plan, re.I))
+          marks = list(re.finditer(r"(?m)^SCENE\s+(\d+)\s*$", plan, re.I))
           scenes = []
-          for i, match in enumerate(blocks):
-              end = blocks[i + 1].start() if i + 1 < len(blocks) else len(plan)
-              description = re.sub(r'\s+', ' ', plan[match.end():end]).strip()
-              if description:
-                  scenes.append((int(match.group(1)), description))
+          for i, m in enumerate(marks):
+              end = marks[i+1].start() if i+1 < len(marks) else len(plan)
+              desc = re.sub(r"\s+", " ", plan[m.end():end]).strip()
+              if desc:
+                  scenes.append((int(m.group(1)), desc))
           if not scenes:
-              raise RuntimeError('No scenes found in output/visual-plan.txt')
+              raise RuntimeError("No visual scenes found")
 
-          session = requests.Session()
-          session.headers.update({'User-Agent': 'TheDiscoveryRoom/5.0 (educational documentary visual collector)'})
-          seen_hashes = set()
+          s = requests.Session()
+          s.headers.update({"User-Agent": "TheDiscoveryRoom/6.0 (documentary visual research)"})
+          seen = set()
           manifest, credits = [], []
-          loc_disabled = False
-          cf_disabled = False
-          cf_disable_reason = ''
-          STOP = set('''the and for with from into over under this that scene image images visual documentary cinematic showing create realistic professional lighting composition wide horizontal camera shot view fade final absolute black dramatic a an in on of to is are was were be by at as it its their they them his her followed by appears appears title card effect effects'''.split())
-          GENERIC = set('''image photo picture visual view ocean water sea sky cloud clouds earth historic historical archive photograph photography massive dark deep low fast paced montage silhouette'''.split())
+          STOP = set("""the and for with from into over under this that scene image images visual documentary cinematic showing create realistic professional lighting composition wide horizontal camera shot view fade final absolute black dramatic a an in on of to is are was were be by at as it its their they them his her followed appears title card effect effects""".split())
+          GENERIC = set("""image photo picture visual view ocean water sea sky cloud clouds earth historic historical archive photograph photography dark deep low fast paced montage silhouette""".split())
 
-          def clean_html(value):
-              return re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', str(value or '')))).strip()
+          def clean(x):
+              return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(x or "")))).strip()
 
-          def get_json(url, params=None, timeout=(8, 18), attempts=2):
-              last = None
-              for attempt in range(attempts):
+          def get_json(url, params=None, attempts=2):
+              err = None
+              for n in range(attempts):
                   try:
-                      response = session.get(url, params=params, timeout=timeout)
-                      if response.status_code == 429 or response.status_code >= 500:
-                          last = requests.HTTPError(f'HTTP {response.status_code}')
-                          if attempt + 1 < attempts:
-                              time.sleep(2 + attempt * 3)
+                      r = s.get(url, params=params, timeout=(8, 20))
+                      if r.status_code == 429 or r.status_code >= 500:
+                          raise requests.HTTPError("HTTP " + str(r.status_code))
+                      r.raise_for_status()
+                      return r.json()
+                  except Exception as e:
+                      err = e
+                      if n + 1 < attempts:
+                          time.sleep(2 + n * 3)
+              raise RuntimeError(str(err)[:160])
+
+          def terms(text):
+              return [w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in STOP and w not in GENERIC]
+
+          def query_variants(desc):
+              low = desc.lower()
+              rules = [
+                  (r"uss\s+cyclops", ["USS Cyclops collier 1918", "USS Cyclops navy ship photograph"]),
+                  (r"flight\s*19", ["Flight 19 US Navy 1945", "Grumman TBF Avenger 1945"]),
+                  (r"tbf|tbm|grumman.*avenger", ["Grumman TBF Avenger aircraft", "Grumman TBM Avenger US Navy"]),
+                  (r"bermuda.*triangle|miami.*bermuda|bermuda.*san juan", ["Bermuda Atlantic Ocean satellite", "Bermuda Florida Puerto Rico map"]),
+                  (r"barbados", ["Barbados island aerial photograph", "Barbados historical harbor"]),
+                  (r"radio|wireless|transmission", ["vintage ship radio telegraph equipment", "maritime radio operator historical"]),
+                  (r"methane|gas bubble", ["methane hydrate ocean floor scientific", "methane bubbles seafloor"]),
+                  (r"hurricane|tropical cyclone", ["Atlantic hurricane satellite image", "NOAA hurricane satellite"]),
+                  (r"compass|navigation", ["ship compass navigation instrument", "nautical navigation compass historical"]),
+                  (r"shipwreck|wreckage|underwater", ["underwater shipwreck ocean photograph", "NOAA shipwreck underwater"]),
+                  (r"storm|rough sea|towering waves", ["North Atlantic storm waves ship", "NOAA ocean storm waves"]),
+                  (r"cargo ship|ore carrier|collier|steamship|ocean liner", ["historic cargo steamship photograph", "ore carrier ship historical"]),
+                  (r"aircraft|bomber|torpedo bomber|airplane|plane", ["World War II naval aircraft photograph", "US Navy torpedo bomber historical"]),
+                  (r"satellite|earth from space|island", ["Caribbean Sea satellite image", "Atlantic Ocean Earth observation"]),
+                  (r"ocean|sea|waves", ["Atlantic Ocean sea surface photograph", "North Atlantic ocean waves"]),
+              ]
+              for pattern, qs in rules:
+                  if re.search(pattern, low):
+                      return qs
+              words = terms(desc)
+              return [" ".join(words[:7])] if words else ["Atlantic Ocean documentary photograph"]
+
+          def subject_score(desc, title, description):
+              low = desc.lower()
+              meta = (str(title) + " " + str(description)).lower()
+              # Strict checks for named historical subjects.
+              if "uss cyclops" in low:
+                  return 100 if "cyclops" in meta else -100
+              if "flight 19" in low:
+                  return 100 if any(x in meta for x in ["flight 19", "avenger"]) else -100
+              if re.search(r"tbf|tbm|grumman.*avenger", low):
+                  return 100 if any(x in meta for x in ["avenger", "tbf", "tbm", "grumman"]) else -100
+              checks = [
+                  (r"radio|wireless|transmission", ["radio", "wireless", "telegraph", "transmitter"]),
+                  (r"methane|gas bubble", ["methane", "hydrate", "gas bubble"]),
+                  (r"hurricane|tropical cyclone", ["hurricane", "cyclone", "tropical storm"]),
+                  (r"compass|navigation", ["compass", "navigation", "nautical"]),
+                  (r"underwater|shipwreck|wreckage", ["underwater", "shipwreck", "wreck"]),
+                  (r"cargo ship|ore carrier|collier|steamship|ocean liner", ["ship", "vessel", "steamer", "carrier", "collier"]),
+                  (r"aircraft|bomber|torpedo bomber|airplane|plane", ["aircraft", "airplane", "bomber", "aviation", "avenger"]),
+                  (r"barbados", ["barbados"]),
+                  (r"bermuda|miami|san juan|caribbean|bahamas|puerto rico", ["bermuda", "caribbean", "bahamas", "puerto rico", "florida", "cuba"]),
+              ]
+              for pattern, accepted in checks:
+                  if re.search(pattern, low):
+                      return 30 if any(x in meta for x in accepted) else -50
+              qwords = set(terms(" ".join(query_variants(desc))))
+              hits = sum(1 for w in qwords if w in meta)
+              return hits * 8 if hits >= 2 else -20
+
+          def commons(desc):
+              found = []
+              for query in query_variants(desc):
+                  try:
+                      data = get_json("https://commons.wikimedia.org/w/api.php", {
+                          "action":"query","format":"json","generator":"search",
+                          "gsrsearch":query,"gsrnamespace":6,"gsrlimit":35,
+                          "prop":"imageinfo","iiprop":"url|mime|extmetadata","iiurlwidth":1800
+                      })
+                      for page in data.get("query",{}).get("pages",{}).values():
+                          info = (page.get("imageinfo") or [{}])[0]
+                          meta = info.get("extmetadata",{})
+                          title = page.get("title","")
+                          descmeta = clean(meta.get("ImageDescription",{}).get("value",""))
+                          lic = clean(meta.get("LicenseShortName",{}).get("value",""))
+                          licurl = clean(meta.get("LicenseUrl",{}).get("value",""))
+                          allrights = (lic+" "+licurl).lower()
+                          if any(x in allrights for x in ["noncommercial","by-nc","by-nd","no derivatives"]):
                               continue
-                          raise last
-                      response.raise_for_status()
-                      return response.json()
-                  except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
-                      last = exc
-                      if attempt + 1 < attempts:
-                          time.sleep(2 + attempt * 2)
-                  except Exception as exc:
-                      last = exc
-                      break
-              raise RuntimeError(str(last)[:180])
+                          if not any(x in lic.lower() for x in ["public domain","cc0","cc by","cc-by"]):
+                              continue
+                          if not str(info.get("mime","")).startswith("image/"):
+                              continue
+                          score = subject_score(desc,title,descmeta)
+                          if score < 0:
+                              continue
+                          url = info.get("thumburl") or info.get("url")
+                          if url:
+                              found.append((score,url,{
+                                  "source":"Wikimedia Commons","title":title,
+                                  "author":clean(meta.get("Artist",{}).get("value","")) or "Unknown",
+                                  "license":lic,"license_url":licurl,
+                                  "source_page":"https://commons.wikimedia.org/wiki/"+quote(title.replace(" ","_"))
+                              }))
+                  except Exception as e:
+                      print("Commons query issue:",str(e)[:120],flush=True)
+              return found
 
-          def download_image(url):
-              if not url or not str(url).startswith('http'):
-                  return None
+          def loc(desc):
+              found=[]
+              # LOC is especially useful for historical ships, aircraft, radio and archival scenes.
+              if not re.search(r"uss|flight|avenger|aircraft|historic|steamship|radio|ship|navy|barbados",desc,re.I):
+                  return found
+              for query in query_variants(desc):
+                  try:
+                      data=get_json("https://www.loc.gov/search/",{"q":query,"fo":"json","c":35},attempts=1)
+                      for item in data.get("results",[]):
+                          title=item.get("title","")
+                          dsc=" ".join(str(item.get(k,"")) for k in ["description","summary","subject","date","partof"])
+                          score=subject_score(desc,title,dsc)
+                          if score<0: continue
+                          rights=" ".join(str(item.get(k,"")) for k in ["rights","rights_information","rights_advisory"]).lower()
+                          if not any(x in rights for x in ["public domain","no known restrictions","no known copyright restrictions"]):
+                              continue
+                          images=item.get("image_url") or []
+                          if isinstance(images,str): images=[images]
+                          image_url=next((u.split("#")[0] for u in reversed(images) if isinstance(u,str) and u.startswith("http") and not u.lower().endswith(".gif")),None)
+                          if image_url:
+                              found.append((score,image_url,{
+                                  "source":"Library of Congress","title":title,
+                                  "author":", ".join(item.get("contributor",[]) or []) or "Library of Congress catalog record",
+                                  "license":clean(item.get("rights") or item.get("rights_advisory") or "No known restrictions stated"),
+                                  "license_url":"https://www.loc.gov/rr/print/","source_page":item.get("id","")
+                              }))
+                  except Exception as e:
+                      print("LOC query issue:",str(e)[:120],flush=True)
+              return found
+
+          def nasa(desc):
+              found=[]
+              # NASA is searched for Earth observation/science/space subjects, not generic historic ships.
+              if not re.search(r"satellite|earth|space|cloud|hurricane|climate|ocean|island|caribbean|storm",desc,re.I):
+                  return found
+              for query in query_variants(desc):
+                  try:
+                      data=get_json("https://images-api.nasa.gov/search",{"q":query,"media_type":"image","page_size":60})
+                      for item in data.get("collection",{}).get("items",[]):
+                          record=(item.get("data") or [{}])[0]
+                          title=record.get("title","")
+                          dsc=record.get("description","")
+                          score=subject_score(desc,title,dsc)
+                          if score<0: continue
+                          links=item.get("links") or []
+                          preview=next((x.get("href") for x in links if x.get("rel")=="preview"),None)
+                          if preview:
+                              found.append((score,preview,{
+                                  "source":"NASA Image and Video Library","title":title,
+                                  "author":record.get("center") or "NASA",
+                                  "license":"NASA media; verify item-specific third-party credit",
+                                  "license_url":"https://www.nasa.gov/nasa-brand-center/images-and-media/",
+                                  "source_page":"https://images.nasa.gov/details/"+record.get("nasa_id","")
+                              }))
+                  except Exception as e:
+                      print("NASA query issue:",str(e)[:120],flush=True)
+              return found
+
+          def download(url):
               try:
-                  response = session.get(url, timeout=(8, 25))
-                  response.raise_for_status()
-                  raw = response.content
-                  if len(raw) < 6000:
-                      return None
-                  with Image.open(BytesIO(raw)) as im:
-                      im.verify()
+                  r=s.get(url,timeout=(8,25)); r.raise_for_status()
+                  raw=r.content
+                  if len(raw)<6000: return None
+                  with Image.open(BytesIO(raw)) as im: im.verify()
                   return raw
-              except Exception as exc:
-                  print('Candidate download rejected:', str(exc)[:120], flush=True)
+              except Exception:
                   return None
 
-          def save_image(raw, path):
-              with Image.open(BytesIO(raw)) as source:
-                  image = ImageOps.fit(source.convert('RGB'), (1280, 720), method=Image.Resampling.LANCZOS)
-              digest = hashlib.sha256(image.tobytes()).hexdigest()
-              if digest in seen_hashes:
-                  return False
-              seen_hashes.add(digest)
-              image.save(path, 'JPEG', quality=91, optimize=True)
+          def save(raw,path):
+              with Image.open(BytesIO(raw)) as im:
+                  im=ImageOps.fit(im.convert("RGB"),(1280,720),method=Image.Resampling.LANCZOS)
+              digest=hashlib.sha256(im.tobytes()).hexdigest()
+              if digest in seen: return False
+              seen.add(digest)
+              im.save(path,"JPEG",quality=92,optimize=True)
               return True
 
-          def scene_query(description):
-              low = description.lower()
-              # Prefer the actual subject over sound, editing and camera directions.
-              rules = [
-                  (r'uss\s+cyclops', 'USS Cyclops collier ship 1918'),
-                  (r'flight\s*19', 'Flight 19 US Navy Avenger aircraft 1945'),
-                  (r'(tbf|tbm)\s+avenger|grumman.*avenger', 'Grumman TBF TBM Avenger aircraft'),
-                  (r'bermuda\s+triangle', 'Bermuda Triangle Atlantic Ocean map'),
-                  (r'barbados', 'Barbados island Caribbean'),
-                  (r'caribbean|southeastern coast|puerto rico|bahamas', 'Caribbean Sea satellite Florida Bahamas'),
-                  (r'radio|wireless|transmission', 'vintage maritime radio communication equipment'),
-                  (r'methane|gas bubbles', 'methane gas bubbles ocean floor scientific'),
-                  (r'hurricane|tropical cyclone', 'Atlantic hurricane satellite imagery'),
-                  (r'compass|navigation', 'ship navigation compass instrument'),
-                  (r'shipwreck|wreckage|underwater', 'underwater shipwreck ocean'),
-                  (r'storm|rough sea|towering waves', 'Atlantic storm waves cargo ship'),
-                  (r'cargo ship|ore carrier|collier|steamship|ocean liner', 'historic cargo steamship ship'),
-                  (r'aircraft|bomber|torpedo bomber|airplane|plane', 'World War II naval aircraft bomber'),
-                  (r'satellite|earth from space', 'Earth Atlantic Ocean satellite photograph'),
-                  (r'ocean|sea|waves', 'Atlantic Ocean waves at night'),
-              ]
-              for pattern, query in rules:
-                  if re.search(pattern, low):
-                      return query
-              tokens = [w for w in re.findall(r'[a-z]{3,}', low) if w not in STOP and w not in GENERIC]
-              return ' '.join(tokens[:6]) or 'Atlantic Ocean documentary visual'
-
-          def required_subject(description, title, desc):
-              low = description.lower()
-              meta = (str(title) + ' ' + str(desc)).lower()
-              # When a scene is a montage of ship + aircraft, either half is useful;
-              # otherwise aircraft-specific scenes must match aviation metadata.
-              has_ship = bool(re.search(r'cargo ship|ore carrier|collier|steamship|ocean liner', low))
-              has_aircraft = bool(re.search(r'aircraft|bomber|torpedo bomber|airplane|plane', low))
-              if has_ship and has_aircraft:
-                  return any(term in meta for term in ['ship', 'vessel', 'steamer', 'carrier', 'collier', 'aircraft', 'airplane', 'bomber', 'aviation', 'avenger'])
-              checks = [
-                  (r'uss\s+cyclops', ['cyclops']),
-                  (r'flight\s*19', ['flight 19', 'avenger']),
-                  (r'(tbf|tbm)\s+avenger|grumman.*avenger', ['avenger', 'tbf', 'tbm', 'grumman']),
-                  (r'caribbean|southeastern coast|puerto rico|bahamas', ['caribbean', 'bahamas', 'puerto rico', 'florida', 'cuba', 'bermuda', 'hispaniola']),
-                  (r'aircraft|bomber|torpedo bomber|airplane|plane', ['aircraft', 'airplane', 'bomber', 'aviation', 'fighter', 'avenger']),
-                  (r'radio|wireless|transmission', ['radio', 'wireless', 'transmitter']),
-                  (r'methane|gas bubbles', ['methane', 'gas bubble']),
-                  (r'hurricane|tropical cyclone', ['hurricane', 'tropical cyclone']),
-                  (r'compass|navigation', ['compass', 'navigation', 'compass rose']),
-                  (r'underwater|shipwreck|wreckage', ['underwater', 'shipwreck', 'wreck']),
-                  (r'cargo ship|ore carrier|collier|steamship|ocean liner', ['ship', 'vessel', 'steamer', 'carrier', 'collier']),
-              ]
-              for pattern, allowed in checks:
-                  if re.search(pattern, low):
-                      if not any(term in meta for term in allowed):
-                          return False
-                      # Historical named entities must be explicit in metadata.
-                      if 'uss cyclops' in low and 'cyclops' not in meta:
-                          return False
-                      if 'flight 19' in low and not any(x in meta for x in ['flight 19', 'avenger']):
-                          return False
-                      return True
-              # Generic descriptions: require at least two meaningful query words.
-              qwords = [w for w in re.findall(r'[a-z]{4,}', scene_query(description).lower()) if w not in GENERIC and w not in STOP]
-              hits = sum(1 for w in set(qwords) if w in meta)
-              return hits >= 2
-
-          def commons_candidates(query, description):
-              output = []
-              try:
-                  data = get_json('https://commons.wikimedia.org/w/api.php', {
-                      'action': 'query', 'format': 'json', 'generator': 'search',
-                      'gsrsearch': query, 'gsrnamespace': 6, 'gsrlimit': 30,
-                      'prop': 'imageinfo', 'iiprop': 'url|mime|extmetadata', 'iiurlwidth': 1600
-                  })
-                  pages = data.get('query', {}).get('pages', {}).values()
-                  for page in pages:
-                      info = (page.get('imageinfo') or [{}])[0]
-                      meta = info.get('extmetadata', {})
-                      title = page.get('title', '')
-                      desc = clean_html(meta.get('ImageDescription', {}).get('value', ''))
-                      lic = clean_html(meta.get('LicenseShortName', {}).get('value', ''))
-                      lic_url = clean_html(meta.get('LicenseUrl', {}).get('value', ''))
-                      combined = (lic + ' ' + lic_url).lower()
-                      if any(x in combined for x in ['noncommercial', 'by-nc', 'by-nd', 'no derivatives']):
-                          continue
-                      if not any(x in lic.lower() for x in ['public domain', 'cc0', 'cc by', 'cc-by']):
-                          continue
-                      if not str(info.get('mime', '')).startswith('image/'):
-                          continue
-                      if not required_subject(description, title, desc):
-                          continue
-                      url = info.get('thumburl') or info.get('url')
-                      if url:
-                          output.append((url, {
-                              'source': 'Wikimedia Commons', 'title': title,
-                              'author': clean_html(meta.get('Artist', {}).get('value', '')) or 'Unknown',
-                              'license': lic, 'license_url': lic_url,
-                              'source_page': 'https://commons.wikimedia.org/wiki/' + quote(title.replace(' ', '_'))
-                          }))
-              except Exception as exc:
-                  print('Wikimedia search issue:', str(exc)[:160], flush=True)
-              return output
-
-          def loc_candidates(query, description):
-              global loc_disabled
-              output = []
-              if loc_disabled:
-                  return output
-              try:
-                  data = get_json('https://www.loc.gov/search/', {'q': query, 'fo': 'json', 'c': 30}, timeout=(6, 12), attempts=1)
-                  for item in data.get('results', []):
-                      title = item.get('title', '')
-                      desc = ' '.join(str(item.get(k, '')) for k in ['description', 'summary', 'subject', 'date', 'partof'])
-                      if not required_subject(description, title, desc):
-                          continue
-                      rights = ' '.join(str(item.get(k, '')) for k in ['rights', 'rights_information', 'rights_advisory']).lower()
-                      if not any(term in rights for term in ['public domain', 'no known restrictions', 'no known copyright restrictions']):
-                          continue
-                      images = item.get('image_url') or []
-                      if isinstance(images, str):
-                          images = [images]
-                      image_url = next((u.split('#')[0] for u in reversed(images) if isinstance(u, str) and u.startswith('http') and not u.lower().endswith('.gif')), None)
-                      if image_url:
-                          output.append((image_url, {
-                              'source': 'Library of Congress', 'title': title,
-                              'author': ', '.join(item.get('contributor', []) or []) or 'Library of Congress catalog record',
-                              'license': clean_html(item.get('rights') or item.get('rights_advisory') or 'No known restrictions stated'),
-                              'license_url': 'https://www.loc.gov/rr/print/', 'source_page': item.get('id', '')
-                          }))
-              except Exception as exc:
-                  print('Library of Congress unavailable; disabling it for this run:', str(exc)[:150], flush=True)
-                  loc_disabled = True
-              return output
-
-          def nasa_candidates(query, description):
-              output = []
-              low = description.lower()
-              if not any(x in low for x in ['satellite', 'earth', 'space', 'cloud', 'hurricane', 'climate', 'ocean current', 'caribbean']):
-                  return output
-              try:
-                  data = get_json('https://images-api.nasa.gov/search', {'q': query, 'media_type': 'image'}, timeout=(8, 18), attempts=2)
-                  for item in data.get('collection', {}).get('items', [])[:40]:
-                      record = item.get('data', [{}])[0]
-                      title, desc = record.get('title', ''), record.get('description', '')
-                      if not required_subject(description, title, desc):
-                          continue
-                      preview = next((x.get('href') for x in item.get('links', []) if x.get('rel') == 'preview'), None)
-                      if preview:
-                          output.append((preview, {
-                              'source': 'NASA Image and Video Library', 'title': title,
-                              'author': record.get('center') or 'NASA',
-                              'license': 'NASA media; check item credits and NASA usage guidance',
-                              'license_url': 'https://www.nasa.gov/nasa-brand-center/images/',
-                              'source_page': 'https://images.nasa.gov/details/' + record.get('nasa_id', '')
-                          }))
-              except Exception as exc:
-                  print('NASA search issue:', str(exc)[:150], flush=True)
-              return output
-
-          def map_image(kind, filename):
-              geo_url = 'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson'
-              data = get_json(geo_url, timeout=(8, 20), attempts=2)
-              fig, ax = plt.subplots(figsize=(12.8, 7.2), dpi=100)
-              fig.patch.set_facecolor('#071321'); ax.set_facecolor('#0b2032')
-              bounds = (-90, -55, 5, 48) if kind == 'triangle' else (-85, -25, 5, 55)
-              for feature in data['features']:
-                  geom = feature.get('geometry') or {}
-                  polys = [geom.get('coordinates', [])] if geom.get('type') == 'Polygon' else geom.get('coordinates', []) if geom.get('type') == 'MultiPolygon' else []
+          def make_map(kind,path):
+              url="https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_110m_land.geojson"
+              data=get_json(url)
+              fig,ax=plt.subplots(figsize=(12.8,7.2),dpi=100)
+              fig.patch.set_facecolor("#071321"); ax.set_facecolor("#0b2032")
+              bounds=(-90,-55,5,48) if kind=="triangle" else (-85,-25,5,55)
+              for feature in data["features"]:
+                  geom=feature.get("geometry") or {}
+                  polys=[geom.get("coordinates",[])] if geom.get("type")=="Polygon" else geom.get("coordinates",[]) if geom.get("type")=="MultiPolygon" else []
                   for poly in polys:
                       if poly:
-                          ring = poly[0]
-                          ax.fill([p[0] for p in ring], [p[1] for p in ring], color='#203d50', zorder=1)
-              ax.set_xlim(bounds[0], bounds[1]); ax.set_ylim(bounds[2], bounds[3])
-              ax.grid(color='#54758a', alpha=.28, linewidth=.6)
-              ax.tick_params(colors='#9db6c7', labelsize=8)
-              for spine in ax.spines.values(): spine.set_color('#54758a')
-              if kind == 'triangle':
-                  places = {'Miami': (-80.19, 25.76), 'Bermuda': (-64.75, 32.30), 'San Juan': (-66.10, 18.46)}
-                  ax.add_patch(Polygon(list(places.values()), closed=True, fill=False, edgecolor='#e5b94f', linewidth=2, linestyle='--', zorder=4))
-                  title, subtitle = 'THE BERMUDA TRIANGLE', 'Approximate commonly cited vertices; not an official boundary'
+                          ring=poly[0]
+                          ax.fill([p[0] for p in ring],[p[1] for p in ring],color="#203d50",zorder=1)
+              ax.set_xlim(bounds[0],bounds[1]); ax.set_ylim(bounds[2],bounds[3])
+              ax.grid(color="#54758a",alpha=.28,linewidth=.6)
+              ax.tick_params(colors="#9db6c7",labelsize=8)
+              for sp in ax.spines.values(): sp.set_color("#54758a")
+              if kind=="triangle":
+                  places={"Miami":(-80.19,25.76),"Bermuda":(-64.75,32.30),"San Juan":(-66.10,18.46)}
+                  ax.add_patch(Polygon(list(places.values()),closed=True,fill=False,edgecolor="#e5b94f",linewidth=2,linestyle="--",zorder=4))
+                  title="THE BERMUDA TRIANGLE"
+                  subtitle="Approximate commonly cited vertices; not an official boundary"
               else:
-                  places = {'Rio de Janeiro': (-43.2, -22.9), 'Barbados': (-59.6, 13.1), 'Baltimore': (-76.61, 39.29)}
-                  title, subtitle = 'USS CYCLOPS — GEOGRAPHIC CONTEXT', 'Barbados was the last known stop; exact final route unknown'
-              for name, (x, y) in places.items():
-                  ax.scatter(x, y, color='#f0c45c', s=38, zorder=5)
-                  ax.annotate(name, (x, y), xytext=(6, 7), textcoords='offset points', color='white', fontsize=9, zorder=6)
-              ax.set_title(title, color='#f1d28a', fontsize=17, fontweight='bold', pad=18)
-              fig.text(.5, .035, subtitle, color='#c2d2df', ha='center', fontsize=9)
-              plt.tight_layout(rect=[0, .06, 1, .94])
-              fig.savefig(filename, dpi=100, facecolor=fig.get_facecolor()); plt.close(fig)
-              return {'source': 'Generated geographic map using Natural Earth data', 'title': title,
-                      'author': 'Discovery Room', 'license': 'Natural Earth public domain data',
-                      'license_url': 'https://www.naturalearthdata.com/about/terms-of-use/', 'source_page': geo_url}
+                  places={"Rio de Janeiro":(-43.2,-22.9),"Barbados":(-59.6,13.1),"Baltimore":(-76.61,39.29)}
+                  title="USS CYCLOPS — GEOGRAPHIC CONTEXT"
+                  subtitle="Barbados was its last known stop; exact final route and position remain unknown"
+              for name,(x,y) in places.items():
+                  ax.scatter(x,y,color="#f0c45c",s=38,zorder=5)
+                  ax.annotate(name,(x,y),xytext=(6,7),textcoords="offset points",color="white",fontsize=9,zorder=6)
+              ax.set_title(title,color="#f1d28a",fontsize=17,fontweight="bold",pad=18)
+              fig.text(.5,.035,subtitle,color="#c2d2df",ha="center",fontsize=9)
+              plt.tight_layout(rect=[0,.06,1,.94])
+              fig.savefig(path,dpi=100,facecolor=fig.get_facecolor()); plt.close(fig)
+              return {"source":"Generated geographic map using Natural Earth data","title":title,
+                      "author":"The Discovery Room","license":"Natural Earth public domain data",
+                      "license_url":"https://www.naturalearthdata.com/about/terms-of-use/","source_page":url}
 
-          def local_graphic(description, number, filename):
-              # Honest, locally generated illustrative fallback; no invented archival evidence.
-              rng = np.random.default_rng(number)
-              y = np.linspace(0, 1, 720)[:, None, None]
-              top = np.array([5, 15, 29], dtype=float)[None, None, :]
-              bottom = np.array([12, 48, 66], dtype=float)[None, None, :]
-              gradient = top * (1-y) + bottom * y
-              noise = rng.normal(0, 2.0, (720, 1280, 1))
-              arr = np.clip(gradient + noise, 0, 255).astype('uint8')
-              image = Image.fromarray(arr, 'RGB').convert('RGBA')
-              overlay = Image.new('RGBA', image.size, (0,0,0,0))
-              draw = ImageDraw.Draw(overlay)
-              for i in range(12):
-                  yy = 390 + i * 23
-                  draw.arc((-160+i*10, yy-100, 1450-i*12, yy+210), 5, 175, fill=(110,170,190,35), width=3)
-              draw.rectangle((0, 0, 1280, 720), outline=(190,205,215,35), width=3)
+          def ai_fallback(desc,seed):
+              token=os.environ.get("CF_TOKEN"); account=os.environ.get("CF_ACCOUNT")
+              if not token or not account: return None
+              url=f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-2-klein-4b"
+              prompt=("Create a historically responsible 16:9 documentary illustration: "+desc[:650]+
+                      ". Clearly an illustrative recreation, not an archival photograph. No text, labels, logos, watermark or invented map.")
+              r=requests.post(url,headers={"Authorization":f"Bearer {token}"},
+                  files={"prompt":(None,prompt),"width":(None,"1280"),"height":(None,"720"),"seed":(None,str(seed))},timeout=120)
+              if r.status_code==429:
+                  print("Cloudflare quota/rate limit reached; disabling AI fallback for this run.",flush=True)
+                  return None
+              r.raise_for_status()
+              encoded=r.json().get("result",{}).get("image")
+              return base64.b64decode(encoded) if encoded else None
+
+          for number,desc in scenes:
+              print(f"\nSCENE {number}: {desc[:130]}",flush=True)
+              path=os.path.join(OUT,f"scene-{number:03d}.jpg")
+              low=desc.lower()
+              info=None
+              # Map triggers use geography terms too; do not require exact phrase "Bermuda Triangle".
               try:
-                  font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 24)
-                  small = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 16)
-              except Exception:
-                  font = small = ImageFont.load_default()
-              draw.text((72, 78), 'THE DISCOVERY ROOM', font=small, fill=(200,215,225,210))
-              draw.text((72, 610), f'ILLUSTRATIVE VISUAL  |  SCENE {number:02d}', font=font, fill=(230,235,240,230))
-              image = Image.alpha_composite(image, overlay).convert('RGB').filter(ImageFilter.GaussianBlur(0.25))
-              image.save(filename, 'JPEG', quality=90, optimize=True)
-              with open(filename, 'rb') as f:
-                  raw = f.read()
-              with Image.open(BytesIO(raw)) as im:
-                  digest = hashlib.sha256(im.tobytes()).hexdigest()
-              seen_hashes.add(digest)
-              return {'source': 'Generated local illustrative graphic (Pillow)', 'title': 'Abstract oceanic documentary illustration',
-                      'author': 'The Discovery Room', 'license': 'Original generated graphic', 'license_url': '', 'source_page': ''}
+                  if (("miami" in low and "bermuda" in low and "san juan" in low) or
+                      ("bermuda triangle" in low and any(x in low for x in ["map","triangle","boundary","vertices"]))):
+                      info=make_map("triangle",path)
+                  elif "uss cyclops" in low and any(x in low for x in ["route","map","barbados","last known"]):
+                      info=make_map("cyclops",path)
+              except Exception as e:
+                  print("Map generation failed:",str(e)[:140],flush=True)
 
-          def ai_image(description, seed):
-              global cf_disabled, cf_disable_reason
-              token, account = os.environ.get('CF_TOKEN'), os.environ.get('CF_ACCOUNT')
-              if not token or not account:
-                  raise RuntimeError('Cloudflare credentials unavailable')
-              url = f'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-2-klein-4b'
-              prompt = ('Create a cinematic 16:9 documentary illustration. '
-                        'Scene: ' + description[:700] +
-                        '. Historically accurate where applicable. '
-                        'Illustrative recreation, not archival evidence. '
-                        'No text, labels, logos, watermarks or invented maps.')
-              response = requests.post(
-                  url,
-                  headers={'Authorization': f'Bearer {token}'},
-                  files={'prompt': (None, prompt), 'width': (None, '1280'),
-                         'height': (None, '720'), 'seed': (None, str(seed))},
-                  timeout=120
-              )
-              if response.status_code == 429:
-                  cf_disabled = True
-                  cf_disable_reason = 'HTTP 429 rate/quota limit'
-                  raise RuntimeError('Cloudflare returned 429; AI requests disabled for remaining scenes')
-              if response.status_code >= 500:
-                  raise RuntimeError('Cloudflare server error ' + str(response.status_code))
-              response.raise_for_status()
-              payload = response.json()
-              encoded = payload.get('result', {}).get('image')
-              if not encoded:
-                  raise RuntimeError('Cloudflare returned no image data')
-              return base64.b64decode(encoded)
-
-          for number, description in scenes:
-              print(f'\nSCENE {number}: {description[:150]}', flush=True)
-              filename = os.path.join(OUT, f'scene-{number:03d}.jpg')
-              low = description.lower()
-              info, saved = None, False
-
-              try:
-                  if 'bermuda triangle' in low and any(x in low for x in ['map', 'miami', 'san juan', 'red lines', 'triangle covering']):
-                      info = map_image('triangle', filename)
-                      saved = True
-                  elif 'uss cyclops' in low and any(x in low for x in ['route', 'map', 'barbados']):
-                      info = map_image('cyclops', filename)
-                      saved = True
-              except Exception as exc:
-                  print('Map generation failed:', str(exc)[:140], flush=True)
-
-              concrete_subject = any(x in low for x in [
-                  'ship', 'aircraft', 'plane', 'island', 'satellite', 'earth',
-                  'radio', 'compass', 'storm', 'waves', 'ocean', 'sea',
-                  'cloud', 'hurricane', 'methane', 'map', 'wreckage',
-                  'underwater', 'barbados', 'bermuda', 'cyclops', 'flight 19'
-              ])
-              force_graphic = ('title card' in low) or ('sound' in low and not concrete_subject) or (not concrete_subject)
-
-              if not saved and not force_graphic:
-                  query = scene_query(description)
-                  print('Targeted search:', query, flush=True)
-                  candidates = []
-                  candidates.extend(commons_candidates(query, description))
-
-                  if any(x in low for x in ['uss cyclops', 'flight 19', 'avenger', 'historic', 'steamship', 'radio']):
-                      candidates.extend(loc_candidates(query, description))
-
-                  candidates.extend(nasa_candidates(query, description))
-                  seen_urls = set()
-
-                  for url, metadata in candidates:
-                      if url in seen_urls:
-                          continue
-                      seen_urls.add(url)
-                      raw = download_image(url)
-                      if not raw:
-                          continue
+              if not info:
+                  candidates=[]
+                  candidates += commons(desc)
+                  candidates += loc(desc)
+                  candidates += nasa(desc)
+                  candidates.sort(key=lambda x:x[0],reverse=True)
+                  urls=set()
+                  for score,url,meta in candidates:
+                      if url in urls: continue
+                      urls.add(url)
+                      raw=download(url)
+                      if raw and save(raw,path):
+                          info=meta
+                          print(f"Accepted REAL image (score {score}): {meta['title'][:100]}",flush=True)
+                          break
+                  if not info:
+                      print("No sufficiently relevant licensed real image found; rejecting weak matches.",flush=True)
                       try:
-                          if save_image(raw, filename):
-                              info, saved = metadata, True
-                              print('Accepted relevant real image:', metadata['title'][:110], flush=True)
-                              break
-                          print('Duplicate candidate rejected; trying next.', flush=True)
-                      except Exception as exc:
-                          print('Image processing rejected:', str(exc)[:120], flush=True)
-
-              if not saved:
-                  if not force_graphic and not cf_disabled:
-                      try:
-                          raw = ai_image(description, 9100 + number)
-                          if save_image(raw, filename):
-                              info = {
-                                  'source': 'Cloudflare Workers AI',
-                                  'title': 'AI-generated illustrative recreation',
-                                  'author': 'Cloudflare Workers AI',
-                                  'license': 'AI-generated',
-                                  'license_url': '',
-                                  'source_page': ''
-                              }
-                              saved = True
-                              print('Created AI illustrative image.', flush=True)
-                      except Exception as exc:
-                          print('AI fallback unavailable:', str(exc)[:160], flush=True)
-
-                  if not saved:
-                      info = local_graphic(description, number, filename)
-                      saved = True
-                      print('Created local illustrative fallback graphic.', flush=True)
-
-              info.update({
-                  'scene': number,
-                  'description': description,
-                  'file': filename,
-                  'width': 1280,
-                  'height': 720,
-                  'status': 'created'
-              })
+                          raw=ai_fallback(desc,7300+number)
+                          if raw and save(raw,path):
+                                     info={"source":"Cloudflare Workers AI","title":"AI-generated illustrative recreation",
+                                    "author":"Cloudflare Workers AI","license":"AI-generated",
+                                    "license_url":"","source_page":""}
+                      except Exception as e:
+                          print("AI fallback unavailable:",str(e)[:130],flush=True)
+              if not info:
+                  # Do not disguise a generic placeholder as a documentary photo.
+                  continue
+              info.update({"scene":number,"description":desc,"file":path,"width":1280,"height":720,"status":"created"})
               manifest.append(info)
-
               credits.append(
                   f"SCENE {number}\nSource: {info['source']}\nTitle: {info['title']}\n"
                   f"Creator: {info['author']}\nLicense: {info['license']}\n"
                   f"License URL: {info['license_url']}\nSource page: {info['source_page']}\n"
               )
 
-          recorded = {item['scene'] for item in manifest}
-          for number, description in scenes:
+          recorded={x["scene"] for x in manifest}
+          for number,desc in scenes:
               if number not in recorded:
-                  manifest.append({
-                      'scene': number,
-                      'description': description,
-                      'status': 'missing',
-                      'file': '',
-                      'width': 0,
-                      'height': 0,
-                      'source': 'None'
-                  })
-
-          manifest.sort(key=lambda item: item['scene'])
-
-          with open('output/visual-manifest.json', 'w', encoding='utf-8') as f:
-              json.dump(manifest, f, ensure_ascii=False, indent=2)
-
-          with open('output/credits.txt', 'w', encoding='utf-8') as f:
-              f.write('\n'.join(credits))
-
-          created = [x for x in manifest if x.get('status') == 'created']
-
-          print('\nVISUAL GENERATION COMPLETE', flush=True)
-          print('Scenes:', len(scenes), flush=True)
-          print('Images:', len(created), flush=True)
-          print('Real images:', sum(
-              x.get('source') in (
-                  'NASA Image and Video Library',
-                  'Library of Congress',
-                  'Wikimedia Commons'
-              ) for x in created
-          ), flush=True)
-          print('AI images:', sum(
-              x.get('source') == 'Cloudflare Workers AI' for x in created
-          ), flush=True)
-          print('Local graphics:', sum(
-              x.get('source') == 'Generated local illustrative graphic (Pillow)'
-              for x in created
-          ), flush=True)
-          print('Maps:', sum(
-              str(x.get('source', '')).startswith('Generated geographic')
-              for x in created
-          ), flush=True)
-          print('Missing scenes:', sum(
-              x.get('status') == 'missing' for x in manifest
-          ), flush=True)
+                  manifest.append({"scene":number,"description":desc,"status":"missing","file":"","width":0,"height":0,"source":"None"})
+          manifest.sort(key=lambda x:x["scene"])
+          with open("output/visual-manifest.json","w",encoding="utf-8") as f:
+              json.dump(manifest,f,ensure_ascii=False,indent=2)
+          with open("output/credits.txt","w",encoding="utf-8") as f:
+              f.write("\n".join(credits))
+          created=[x for x in manifest if x.get("status")=="created"]
+          print("\nVERIFIED VISUAL COLLECTION COMPLETE",flush=True)
+          print("Scenes:",len(scenes))
+          print("Images:",len(created))
+          print("Real images:",sum(x["source"] in ["Wikimedia Commons","Library of Congress","NASA Image and Video Library"] for x in created))
+          print("AI illustrations:",sum(x["source"]=="Cloudflare Workers AI" for x in created))
+          print("Maps:",sum(x["source"].startswith("Generated geographic") for x in created))
+          print("Missing scenes:",sum(x["status"]=="missing" for x in manifest))
           PY
+          
       - name: Upload Documentary Files
         if: always()
         uses: actions/upload-artifact@v4
