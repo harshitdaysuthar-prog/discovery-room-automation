@@ -613,7 +613,7 @@ jobs:
               if desc: scenes.append((int(m.group(1)), desc))
           if not scenes: raise RuntimeError('No SCENE blocks found in output/visual-plan.txt')
 
-          # Search one time per distinct subject, not three times for every shot.
+          # Search multiple targeted catalog phrases per distinct subject.
           SUBJECTS = [
             (r'uss\s+cyclops', 'USS Cyclops', '"USS Cyclops"', 'named'),
             (r'flight\s*19', 'Flight 19', '"Flight 19"', 'named'),
@@ -752,13 +752,13 @@ jobs:
               if is_duplicate(im): return False
               im.save(path,'JPEG',quality=91,optimize=True); return True
 
-          def ai(desc, shot_no, angle):
+          def ai(desc, shot_no, angle, attempt=0):
               token=os.environ.get('CF_TOKEN'); account=os.environ.get('CF_ACCOUNT')
               if not token or not account: raise RuntimeError('Cloudflare secrets missing')
-              angles=['wide establishing view','medium documentary view from a different camera position','close detail shot of a distinct relevant object','high aerial perspective','environmental contextual shot']
-              prompt=('Create a clearly AI-generated documentary illustration, NOT an archival photograph or evidence. Subject: '+desc[:420]+'. Camera: '+angles[angle%len(angles)]+'. Make this composition distinct from other shots. Landscape 16:9, realistic natural detail. No text, maps, labels, logos, watermarks or invented readable insignia.')
+              angles=['wide establishing view','medium view from a different camera position','close detail of a distinct relevant object','high aerial perspective','environmental contextual view','historical-documentary reenactment framing']
+              prompt=('Create a clearly AI-generated documentary illustration, NOT an archival photograph or evidence. Subject: '+desc[:420]+'. Camera: '+angles[(angle+attempt)%len(angles)]+'. Shot variation '+str(shot_no)+'. Make the composition visibly different from other shots while keeping the subject accurate. Landscape 16:9, realistic natural detail. No text, maps, labels, logos, watermarks or invented readable insignia.')
               url=f'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/black-forest-labs/flux-2-klein-4b'
-              r=session().post(url,headers={'Authorization':'Bearer '+token},files={'prompt':(None,prompt),'width':(None,'1280'),'height':(None,'720'),'seed':(None,str(12500+shot_no*31+angle))},timeout=180)
+              r=session().post(url,headers={'Authorization':'Bearer '+token},files={'prompt':(None,prompt),'width':(None,'1280'),'height':(None,'720'),'seed':(None,str(12500+shot_no*31+angle+attempt*997))},timeout=180)
               r.raise_for_status(); b=r.json().get('result',{}).get('image')
               if not b: raise RuntimeError('Cloudflare returned no image')
               im=Image.open(BytesIO(base64.b64decode(b))); im.load(); return im
@@ -780,11 +780,34 @@ jobs:
               subject_map.setdefault(label,(q,kind))
           print('Distinct search subjects:',len(subject_map),flush=True)
 
+          def search_phrases(label, q):
+              extras={
+                'USS Cyclops':['USS Cyclops collier 1918','USS Cyclops Navy ship photograph'],
+                'Flight 19':['Flight 19 TBM Avenger 1945','US Navy training aircraft 1945 Florida'],
+                'Grumman TBF/TBM Avenger':['Grumman TBF Avenger aircraft','US Navy TBM Avenger torpedo bomber'],
+                'Bermuda Triangle':['Bermuda Triangle Atlantic Ocean map','Bermuda islands aerial photograph'],
+                'Barbados':['Barbados coastline aerial','Barbados island historical photograph'],
+                'Bermuda island':['Bermuda island aerial photograph','Bermuda coastline'],
+                'Christopher Columbus':['Christopher Columbus ships voyage','Columbus sailing ship historical illustration'],
+                'ocean methane':['methane gas hydrate ocean bubbles','marine gas hydrate seafloor'],
+                'Atlantic hurricane':['Atlantic hurricane satellite image','NOAA hurricane Atlantic satellite'],
+                'maritime compass':['maritime compass antique navigation','ship compass navigation instrument'],
+                'radio communication':['ship radio wireless telegraph equipment','historic radio transmitter receiver'],
+                'shipwreck':['Atlantic shipwreck underwater','historic shipwreck wreckage'],
+                'underwater seafloor':['ocean floor underwater seafloor','Atlantic underwater marine geology'],
+                'aircraft':['naval aircraft historical photograph','military aircraft archive photograph'],
+                'ship':['historic cargo ship steamship photograph','naval vessel collier ship historical'],
+                'storm at sea':['rough sea storm waves photograph','Atlantic ocean storm waves'],
+                'satellite Earth observation':['NASA Atlantic Ocean satellite image','North Atlantic satellite Earth observation'],
+              }
+              return list(dict.fromkeys([q]+extras.get(label,[])))
+
           search_jobs=[]
           for label,(q,kind) in subject_map.items():
-              search_jobs.extend([(label,'commons',q,kind),(label,'loc',q,kind)])
-              if kind=='science' or label in ('Atlantic hurricane','satellite Earth observation'):
-                  search_jobs.append((label,'nasa',q,kind))
+              for phrase in search_phrases(label,q):
+                  search_jobs.extend([(label,'commons',phrase,kind),(label,'loc',phrase,kind)])
+                  if kind=='science' or label in ('Atlantic hurricane','satellite Earth observation'):
+                      search_jobs.append((label,'nasa',phrase,kind))
           pool_size=min(12,max(4,len(search_jobs)))
           results={label:[] for label in subject_map}
           print(f'Launching {len(search_jobs)} catalog searches concurrently (workers={pool_size})',flush=True)
@@ -843,8 +866,16 @@ jobs:
 
           def make_ai_job(job):
               idx,scene_no,desc,angle=job
-              im=ai(desc,idx,angle)
-              return job,im
+              last_error=None
+              for attempt in range(3):
+                  try:
+                      im=ai(desc,idx,angle,attempt)
+                      return job,im
+                  except Exception as e:
+                      last_error=e
+                      time.sleep(1.0+attempt)
+              raise RuntimeError(str(last_error)[:180])
+
           with ThreadPoolExecutor(max_workers=2) as pool:
               futures={pool.submit(make_ai_job,job):job for job in ai_jobs}
               for future in as_completed(futures):
@@ -852,7 +883,15 @@ jobs:
                   path=os.path.join(OUT,f'shot-{idx:03d}-scene-{scene_no:03d}.jpg')
                   try:
                       job,im=future.result()
-                      if save(im,path):
+                      accepted=save(im,path)
+                      if not accepted:
+                          # Retry duplicate-looking AI frames with a changed seed/composition.
+                          for retry in (1,2):
+                              job,im=make_ai_job((idx,scene_no,desc,angle+retry+5))
+                              if save(im,path):
+                                  accepted=True
+                                  break
+                      if accepted:
                           meta={'source':'Cloudflare AI','title':'AI-generated illustrative reenactment','author':'Cloudflare Workers AI','license':'AI-generated illustration; not archival evidence','license_url':'','source_page':'','shot':idx,'scene':scene_no,'shot_angle':angle,'subject_query':subject_for(desc)[0],'description':desc,'file':path,'width':1280,'height':720,'status':'created'}
                           manifest[idx-1]=meta
                           credits[idx-1]=f"SHOT {idx} | SCENE {scene_no}\nSource: Cloudflare AI\nTitle: AI-generated illustrative reenactment\nCreator: Cloudflare Workers AI\nLicense: AI-generated illustration; not archival evidence\n"
@@ -863,15 +902,18 @@ jobs:
           for idx,(scene_no,desc,angle) in enumerate(shot_briefs,1):
               if manifest[idx-1] is None:
                   manifest[idx-1]={'shot':idx,'scene':scene_no,'description':desc,'status':'missing','file':''}
+
           with open('output/visual-manifest.json','w',encoding='utf-8') as f: json.dump(manifest,f,ensure_ascii=False,indent=2)
           with open('output/credits.txt','w',encoding='utf-8') as f: f.write('\n'.join(x for x in credits if x))
+
           made=[x for x in manifest if x and x.get('status')=='created']
           print('\n50-SHOT COLLECTION FINISHED',flush=True)
           print('Requested: 50 | Created:',len(made),'| Missing:',50-len(made),flush=True)
           print('Real:',sum(x.get('source') in ('Wikimedia Commons','Library of Congress','NASA Image and Video Library') for x in made),'| AI:',sum(x.get('source')=='Cloudflare AI' for x in made),flush=True)
-          print('Relevance is checked against source catalog metadata; metadata cannot guarantee visual content.',flush=True)
+          print('Real-photo matching uses catalog titles/descriptions and license metadata; visual contents still require human review.',flush=True)
+          print('AI illustrations are labelled as reenactments, not archival evidence.',flush=True)
           PY
-          
+            
       - name: Upload Documentary Files
         if: always()
         uses: actions/upload-artifact@v4
